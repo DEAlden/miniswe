@@ -1,0 +1,3 @@
+{
+  "install": "bash -lc 'command -v uv >/dev/null 2>&1 || curl -LsSf https://astral.sh/uv/install.sh | sh; export PATH=\"$HOME/.local/bin:$PATH\"; uv tool install --upgrade google-colab-cli && uv sync && uv pip install --python .venv/bin/python --index-url https://download.pytorch.org/whl/cpu torch'"
+}

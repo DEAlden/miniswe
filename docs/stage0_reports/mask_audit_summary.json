@@ -1,0 +1,101 @@
+{
+  "samples_audited": 5,
+  "audit_file": "docs/stage0_mask_audit.md",
+  "samples": [
+    {
+      "sample_index": 1,
+      "id": "1661f9e1-b48d-4d5a-96f8-d1ff49877928",
+      "source": "open_swe:sweagent",
+      "repo": "app-sre/qontract-reconcile",
+      "num_tokens": 11932,
+      "roundtrip_ok": true,
+      "role_counts": {
+        "system_and_env": 7566,
+        "think": 2043,
+        "tool_call_meta": 227,
+        "tool_args": 1398,
+        "assistant_prose": 698
+      },
+      "tool_call_blocks_found": 17,
+      "tool_call_blocks_valid_json": 17,
+      "tool_args_spans_found": 17,
+      "first_tool_args_decoded": " {\"command\": \"find /testbed -type f -name \\\"*.py\\\" | head -50 && echo \\\"---\\\" && ls -la /testbed\"}}\n"
+    },
+    {
+      "sample_index": 2,
+      "id": "35be4f8e-9304-4998-96f7-81bd36436e02",
+      "source": "open_swe:opencode",
+      "repo": "jmccrohan/pysolarmanv5",
+      "num_tokens": 27398,
+      "roundtrip_ok": true,
+      "role_counts": {
+        "system_and_env": 16944,
+        "think": 5056,
+        "tool_call_meta": 379,
+        "tool_args": 4677,
+        "assistant_prose": 342
+      },
+      "tool_call_blocks_found": 29,
+      "tool_call_blocks_valid_json": 29,
+      "tool_args_spans_found": 29,
+      "first_tool_args_decoded": " {\"command\": \"find /testbed -type f -name \\\"*.py\\\" | head -50 && echo \\\"---\\\" && ls /testbed\"}}\n"
+    },
+    {
+      "sample_index": 3,
+      "id": "2b1e1f98-0fcf-4797-9bfb-23be19e08ec8",
+      "source": "open_swe:minisweagent",
+      "repo": "app-sre/qontract-reconcile",
+      "num_tokens": 16161,
+      "roundtrip_ok": true,
+      "role_counts": {
+        "system_and_env": 10066,
+        "think": 2577,
+        "assistant_prose": 754,
+        "tool_call_meta": 377,
+        "tool_args": 2387
+      },
+      "tool_call_blocks_found": 29,
+      "tool_call_blocks_valid_json": 29,
+      "tool_args_spans_found": 29,
+      "first_tool_args_decoded": " {\"command\": \"cd /testbed && ls -la && git log --oneline -3\"}}\n"
+    },
+    {
+      "sample_index": 4,
+      "id": "2cae8bb5-a111-4ad9-b649-0fba436a32ad",
+      "source": "open_swe:openhands",
+      "repo": "app-sre/qontract-reconcile",
+      "num_tokens": 28718,
+      "roundtrip_ok": true,
+      "role_counts": {
+        "system_and_env": 19329,
+        "think": 5282,
+        "tool_call_meta": 366,
+        "tool_args": 3142,
+        "assistant_prose": 599
+      },
+      "tool_call_blocks_found": 26,
+      "tool_call_blocks_valid_json": 26,
+      "tool_args_spans_found": 26,
+      "first_tool_args_decoded": " {\"command\": \"find /workspace/app-sre__qontract-reconcile__1.0 -maxdepth 1 -type d | head -50 && echo \\\"---\\\" && ls /workspace/app-sre__qontract-reconcile__1.0\"}}\n"
+    },
+    {
+      "sample_index": 5,
+      "id": "sloria__environs.73c372df.func_pm_remove_assign__l35izs7k.8qa84d2e",
+      "source": "swe_smith:tool",
+      "repo": "sloria/environs",
+      "num_tokens": 11659,
+      "roundtrip_ok": true,
+      "role_counts": {
+        "system_and_env": 9122,
+        "think": 1182,
+        "tool_call_meta": 310,
+        "tool_args": 1001,
+        "assistant_prose": 44
+      },
+      "tool_call_blocks_found": 22,
+      "tool_call_blocks_valid_json": 22,
+      "tool_args_spans_found": 22,
+      "first_tool_args_decoded": " {\"command\": \"find /testbed -type f -name \\\"*.py\\\" | grep -v \\\"__pycache__\\\" | sort\"}}\n"
+    }
+  ]
+}

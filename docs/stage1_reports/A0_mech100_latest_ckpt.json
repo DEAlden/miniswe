@@ -1,0 +1,8 @@
+{
+  "latest_checkpoint": "step_0000100.pt",
+  "step": 100,
+  "tokens_seen": 26214400,
+  "elapsed_train_sec": 642.57,
+  "best_agentic_bpb": 2.216168,
+  "saved_at_utc": "2026-12-26T02:22:26Z"
+}

@@ -1,0 +1,65 @@
+{
+  "probed_at_utc": "2026-12-25T22:49:36Z",
+  "results": [
+    {
+      "gpu_requested": "G4",
+      "high_mem": false,
+      "auth": "oauth2",
+      "public_api": false,
+      "assign_retries": 0,
+      "probed_at_utc": "2026-12-25T22:48:19Z",
+      "pre_usage": {
+        "balance_cu": 4634.58,
+        "usage_rate_per_hr": 0.0,
+        "active_assignments": 0,
+        "raw": "Current balance: 4634.58 compute units\nUsage rate: 0.00/hr\nActive assignments: 0",
+        "returncode": 0
+      },
+      "assigned": false,
+      "assign_elapsed_sec": 32.47,
+      "hardware": null,
+      "live_usage": null,
+      "cu_per_hr": null,
+      "post_stop_usage": {
+        "balance_cu": 4634.58,
+        "usage_rate_per_hr": 0.0,
+        "active_assignments": 0,
+        "raw": "Current balance: 4634.58 compute units\nUsage rate: 0.00/hr\nActive assignments: 0",
+        "returncode": 0,
+        "zero_verified": true
+      },
+      "error": "[colab] Creating session 'probe_g4'...\n\n[colab] Backend returned HTTP 503 while allocating G4. If this is a newly entitled or first-time Colab account, open https://colab.research.google.com/ once in a browser to accept the Colab Terms of Service. Otherwise, capacity for this runtime may be temporarily unavailable; wait and retry, try another accelerator, or check `colab sessions`.",
+      "total_elapsed_sec": 39.53
+    },
+    {
+      "gpu_requested": "H100",
+      "high_mem": false,
+      "auth": "oauth2",
+      "public_api": false,
+      "assign_retries": 0,
+      "probed_at_utc": "2026-12-25T22:48:59Z",
+      "pre_usage": {
+        "balance_cu": 4634.58,
+        "usage_rate_per_hr": 0.0,
+        "active_assignments": 0,
+        "raw": "Current balance: 4634.58 compute units\nUsage rate: 0.00/hr\nActive assignments: 0",
+        "returncode": 0
+      },
+      "assigned": false,
+      "assign_elapsed_sec": 32.38,
+      "hardware": null,
+      "live_usage": null,
+      "cu_per_hr": null,
+      "post_stop_usage": {
+        "balance_cu": 4634.58,
+        "usage_rate_per_hr": 0.0,
+        "active_assignments": 0,
+        "raw": "Current balance: 4634.58 compute units\nUsage rate: 0.00/hr\nActive assignments: 0",
+        "returncode": 0,
+        "zero_verified": true
+      },
+      "error": "[colab] Creating session 'probe_h100'...\n\n[colab] Backend returned HTTP 503 while allocating H100. If this is a newly entitled or first-time Colab account, open https://colab.research.google.com/ once in a browser to accept the Colab Terms of Service. Otherwise, capacity for this runtime may be temporarily unavailable; wait and retry, try another accelerator, or check `colab sessions`.",
+      "total_elapsed_sec": 39.32
+    }
+  ]
+}

@@ -1,0 +1,10 @@
+{
+  "file": "tokenizer_aux.jsonl.zst",
+  "elapsed_sec": 51.62,
+  "opencode_instruct_samples": 92957,
+  "opencode_instruct_bytes": 175000427,
+  "smoltalk_samples": 19058,
+  "smoltalk_bytes": 75001707,
+  "total_bytes": 250002134,
+  "decontam_hits": 1574
+}

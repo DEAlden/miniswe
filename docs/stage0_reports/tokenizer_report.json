@@ -1,0 +1,50 @@
+{
+  "created_at_utc": "2026-12-25T15:53:14Z",
+  "vocab_size": 32768,
+  "special_tokens": {
+    "<|pad|>": 0,
+    "<|endoftext|>": 1,
+    "<|im_start|>": 2,
+    "<|im_end|>": 3,
+    "<think>": 4,
+    "</think>": 5,
+    "<tool_call>": 6,
+    "</tool_call>": 7,
+    "<tool_response>": 8,
+    "</tool_response>": 9
+  },
+  "full_val_trajectories_roundtrip": {
+    "samples_checked": 1000,
+    "exact_matches": 1000,
+    "exact_match_rate": 1.0,
+    "byte_accounting_exact_matches": 1000,
+    "total_utf8_bytes": 191832499,
+    "total_tokens": 48606766,
+    "utf8_bytes_per_token": 3.9466,
+    "elapsed_sec": 271.38,
+    "throughput_mb_per_sec": 0.71,
+    "failure_examples": []
+  },
+  "val_10k_samples_roundtrip": {
+    "samples_checked": 10000,
+    "exact_matches": 10000,
+    "exact_match_rate": 1.0,
+    "byte_accounting_exact_matches": 10000,
+    "total_utf8_bytes": 22039746,
+    "total_tokens": 5604204,
+    "utf8_bytes_per_token": 3.9327,
+    "elapsed_sec": 32.19,
+    "throughput_mb_per_sec": 0.68,
+    "failure_examples": []
+  },
+  "llama3_comparison": {
+    "reference_repo": "unsloth/llama-3-8b",
+    "reference_vocab_size": 128256,
+    "samples_compared": 200,
+    "total_utf8_bytes": 40154321,
+    "total_tokens": 10372097,
+    "utf8_bytes_per_token": 3.8714,
+    "miniswe_32k_bpt_on_same_200": 3.9369,
+    "relative_compression_vs_llama3": 1.0169
+  }
+}

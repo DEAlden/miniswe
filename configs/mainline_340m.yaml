@@ -1,0 +1,82 @@
+name: mainline_340m
+description: "Route C mainline: ~339.8M non-embedding / ~377.6M total (Gemma 2/3 style 5:1 alternating sliding window)"
+
+model:
+  d_model: 1152
+  n_layers: 24
+  n_heads: 18
+  n_kv_heads: 6
+  head_dim: 64
+  d_ff: 3072
+  vocab_size: 32768
+  tie_word_embeddings: true
+  norm: rmsnorm
+  qk_norm: true
+  rope_theta: 500000.0
+  # Layers 6, 12, 18, 24 are full global attention; remaining 20 layers use sliding window=1024
+  sliding_window: 1024
+  global_layer_interval: 6
+
+loss_weights:
+  tool_args: 1.0
+  think: 0.5
+  assistant_prose: 0.5
+  system_and_tool_response: 0.05
+
+pretrain:
+  schedule: wsd
+  optimizer: adamw  # switch to muon+adamw if ablation A7 exceeds 2x noise band
+  peak_lr: 4.0e-4
+  warmup_ratio: 0.02
+  decay_ratio: 0.15
+  global_batch_tokens: 1048576
+  weight_decay: 0.1
+  dtype: bfloat16
+  stage_2a:
+    target_tokens: 20000000000
+    phase1_tokens: 16000000000
+    phase1_context: 4096
+    phase2_tokens: 4000000000
+    phase2_context: 16384
+    yarn_scale: 4.0
+  stage_2b:
+    target_tokens: 40000000000
+    optional_max_tokens: 60000000000
+    final_context: 32768
+    yarn_scale: 8.0
+    long_context_tail_ratio: 0.20
+
+sft:
+  samples_min: 80000
+  samples_max: 120000
+  code_and_chat_ratio: 0.15
+  context_length: 16384
+  epochs: 2
+  peak_lr: 3.0e-5
+  min_lr: 3.0e-6
+  global_batch_tokens: 131072
+  mask_env_and_system: true
+
+rft_dpo:
+  rollout_samples_per_task: 6
+  max_turns: 8
+  temperature: 0.7
+  top_p: 0.95
+  dpo_beta: 0.1
+  dpo_lr: 5.0e-6
+  dpo_epochs: 2
+
+grpo:
+  trigger_pass_at_8_min: 0.20
+  trigger_pass_at_8_max: 0.75
+  group_size: 8
+  max_turns: 8
+  kl_coef: 0.02
+  sandbox_timeout_sec: 5
+
+storage:
+  hf_private_dev_repo: "DEAlden/miniswe-dev"
+  hf_public_dataset_repo: "DEAlden/miniswe-traces-32k"
+  keep_latest_checkpoints: 3
+  checkpoint_interval_minutes: 30
+  shard_tokens: 100000000

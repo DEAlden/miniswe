@@ -1,0 +1,49 @@
+name: ablation_31m
+description: "31.5M non-embedding / ~48.3M total single-variable architecture ablation config"
+
+model:
+  d_model: 512
+  n_layers: 12
+  n_heads: 8
+  n_kv_heads: 2
+  head_dim: 64
+  d_ff: 1280
+  vocab_size: 32768
+  tie_word_embeddings: true
+  norm: rmsnorm
+  qk_norm: true
+  rope_theta: 500000.0
+  # Default baseline A0 uses full causal attention; A2 overrides to 5:1 sliding window
+  sliding_window: null
+  global_layer_interval: null
+  # Ablation flags (single-variable toggles)
+  use_short_conv: false
+  short_conv_kernel: 4
+  use_block_attnres: false
+  attnres_block_size: 3
+  loop_num_passes: 1
+  use_mla: false
+
+loss_weights:
+  tool_args: 1.0
+  think: 0.5
+  assistant_prose: 0.5
+  system_and_tool_response: 0.05
+
+training:
+  context_length: 4096
+  total_tokens: 500000000
+  global_batch_tokens: 262144
+  optimizer: adamw
+  peak_lr: 6.0e-4
+  min_lr: 0.0
+  warmup_ratio: 0.02
+  decay_ratio: 0.15
+  schedule: wsd
+  weight_decay: 0.1
+  dtype: bfloat16
+  seeds: [42, 137]
+
+long_range_a8:
+  context_length: 16384
+  total_tokens: 2000000000

@@ -1,0 +1,101 @@
+{
+  "probed_at_utc": "2026-12-26T05:34:45Z",
+  "runtimespecs_status": 200,
+  "eligible_specs": [
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null,
+    null
+  ],
+  "high_end_probes": [
+    {
+      "gpu": "G4",
+      "assigned": false,
+      "cu_per_hr": null,
+      "elapsed_sec": 31.56,
+      "error_reason": "NO_RUNTIMES",
+      "hardware": null,
+      "zero_verified": true
+    },
+    {
+      "gpu": "H100",
+      "assigned": false,
+      "cu_per_hr": null,
+      "elapsed_sec": 31.79,
+      "error_reason": "NO_RUNTIMES",
+      "hardware": null,
+      "zero_verified": true
+    },
+    {
+      "gpu": "A100",
+      "assigned": true,
+      "cu_per_hr": 9.59,
+      "elapsed_sec": 31.47,
+      "error_reason": null,
+      "hardware": {
+        "torch_version": "2.14.1+cu130",
+        "cuda_available": true,
+        "gpu_name": "NVIDIA A100-SXM4-40GB",
+        "vram_total_gb": 39.49,
+        "bf16_supported": true,
+        "cpu_count": 12,
+        "disk_free_gb": 235.58,
+        "ram_total_gb": 83.47
+      },
+      "zero_verified": true
+    }
+  ],
+  "l4_concurrency": [
+    {
+      "slot": 1,
+      "assigned": true,
+      "elapsed_sec": 3.59,
+      "runtime_name": "runtimes/conc-l4-1-3e656c",
+      "error_reason": null,
+      "error": null,
+      "active_assignments": 1,
+      "usage_rate_per_hr": 2.73
+    },
+    {
+      "slot": 2,
+      "assigned": false,
+      "elapsed_sec": 1.97,
+      "runtime_name": null,
+      "error_reason": "TOO_MANY_ACTIVE_RUNTIMES",
+      "error": {
+        "code": 9,
+        "message": "CreateAssignment: attempted assignment that exceeded maximum concurrent assignments",
+        "details": [
+          {
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            "reason": "TOO_MANY_ACTIVE_RUNTIMES",
+            "domain": "colaboratory.googleapis.com"
+          }
+        ]
+      }
+    }
+  ],
+  "post_stop_usage": {
+    "balance_cu": 4634.12,
+    "usage_rate_per_hr": 0.0,
+    "active_assignments": 0,
+    "raw": "Current balance: 4634.12 compute units\nUsage rate: 0.00/hr\nActive assignments: 0",
+    "returncode": 0,
+    "deleted_runtimes": [
+      {
+        "runtime_name": "runtimes/conc-l4-1-3e656c",
+        "http_status": 200,
+        "done": true
+      }
+    ],
+    "remaining_public_runtimes": [],
+    "zero_verified": true
+  }
+}

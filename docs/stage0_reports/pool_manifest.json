@@ -1,0 +1,119 @@
+{
+  "created_at_utc": "2026-12-25T15:37:41Z",
+  "elapsed_sec": 442.59,
+  "config": {
+    "target_train_bytes": 2049999999,
+    "open_swe_train_ratio": 0.8,
+    "target_val_trajectories": 1000,
+    "target_heldout_trajectories": 1000,
+    "max_non_python_ratio": 0.05,
+    "heldout_permille": 80,
+    "val_permille": 80,
+    "split_salt": "miniswe-v1-repo-split"
+  },
+  "scanned_rows": 20160,
+  "unique_accepted_trajectories": 13922,
+  "decontam_benchmark_13grams": 209257,
+  "decontam_hits": {
+    "train:bigcodebench": 193,
+    "train:humaneval": 4,
+    "val:bigcodebench": 8,
+    "heldout:bigcodebench": 14,
+    "heldout:humaneval": 1
+  },
+  "skipped_reasons": {
+    "decontam_hit": 220,
+    "val_budget_full": 981,
+    "train_budget_full": 3994,
+    "heldout_budget_full": 258,
+    "duplicate": 785
+  },
+  "repo_overlap_check": {
+    "train_val": 0,
+    "train_heldout": 0,
+    "val_heldout": 0,
+    "zero_leakage_verified": true
+  },
+  "splits": {
+    "train": {
+      "trajectories": 11922,
+      "unique_repos": 865,
+      "total_bytes": 2050002446,
+      "total_tool_calls": 499510,
+      "role_bytes": {
+        "system_and_env": 1128511838,
+        "think": 587099708,
+        "tool_call_meta": 30336710,
+        "tool_args": 267499974,
+        "assistant_prose": 36554216
+      },
+      "source_counts": {
+        "open_swe:claudecode": 1581,
+        "open_swe:opencode": 1538,
+        "open_swe:openhands": 1566,
+        "swe_smith:tool": 1650,
+        "open_swe:minisweagent": 1572,
+        "swe_smith:xml": 2473,
+        "open_swe:sweagent": 1542
+      },
+      "language_counts": {
+        "python": 11922
+      }
+    },
+    "val": {
+      "trajectories": 1000,
+      "unique_repos": 74,
+      "total_bytes": 191832499,
+      "total_tool_calls": 45220,
+      "role_bytes": {
+        "system_and_env": 99601633,
+        "think": 62852630,
+        "tool_call_meta": 2705657,
+        "tool_args": 23784536,
+        "assistant_prose": 2888043
+      },
+      "source_counts": {
+        "open_swe:sweagent": 179,
+        "open_swe:opencode": 199,
+        "open_swe:minisweagent": 173,
+        "open_swe:openhands": 173,
+        "swe_smith:tool": 51,
+        "open_swe:claudecode": 168,
+        "swe_smith:xml": 57
+      },
+      "language_counts": {
+        "python": 1000
+      }
+    },
+    "heldout": {
+      "trajectories": 1000,
+      "unique_repos": 86,
+      "total_bytes": 158678810,
+      "total_tool_calls": 35303,
+      "role_bytes": {
+        "system_and_env": 90285722,
+        "think": 44098694,
+        "tool_call_meta": 2149712,
+        "tool_args": 19576955,
+        "assistant_prose": 2567727
+      },
+      "source_counts": {
+        "swe_smith:tool": 213,
+        "open_swe:openhands": 134,
+        "open_swe:claudecode": 120,
+        "open_swe:minisweagent": 131,
+        "open_swe:opencode": 148,
+        "open_swe:sweagent": 127,
+        "swe_smith:xml": 127
+      },
+      "language_counts": {
+        "python": 1000
+      }
+    }
+  },
+  "files": {
+    "train": "train_trajectories.jsonl.zst",
+    "val": "val_trajectories.jsonl.zst",
+    "heldout": "heldout_trajectories.jsonl.zst"
+  }
+}

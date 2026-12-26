@@ -1,0 +1,219 @@
+{
+  "created_at_utc": "2026-12-25T16:18:34Z",
+  "vocab_size": 32768,
+  "val": {
+    "prefix": "val",
+    "source_file": "val_trajectories.jsonl.zst",
+    "trajectories_packed": 1000,
+    "total_tokens": 48606766,
+    "source_utf8_bytes": 191832499,
+    "utf8_bytes_per_token": 3.9466,
+    "num_shards": 1,
+    "shard_tokens_target": 100000000,
+    "role_token_counts": {
+      "ignore": 0,
+      "system_and_env": 25950012,
+      "think": 14947644,
+      "assistant_prose": 648404,
+      "tool_call_meta": 606963,
+      "tool_args": 6453743
+    },
+    "role_token_ratios": {
+      "ignore": 0.0,
+      "system_and_env": 0.533877,
+      "think": 0.307522,
+      "assistant_prose": 0.01334,
+      "tool_call_meta": 0.012487,
+      "tool_args": 0.132775
+    },
+    "elapsed_sec": 57.95,
+    "shards": [
+      {
+        "shard_index": 0,
+        "tokens_file": "val_000.bin.zst",
+        "roles_file": "val_000.role.bin.zst",
+        "num_tokens": 48606766,
+        "tokens_zst_bytes": 38063771,
+        "roles_zst_bytes": 584656,
+        "tokens_sha256": "845093d22f5b28157220dd6e49c5580b76f0ec2674925d79c6030bd975c55aa4",
+        "roles_sha256": "9b494bdcf680e6482169886c56f257fb7706111a82eae6910053325d343d67c3",
+        "role_token_counts": {
+          "ignore": 0,
+          "system_and_env": 25950012,
+          "think": 14947644,
+          "assistant_prose": 648404,
+          "tool_call_meta": 606963,
+          "tool_args": 6453743
+        }
+      }
+    ]
+  },
+  "heldout": {
+    "prefix": "heldout",
+    "source_file": "heldout_trajectories.jsonl.zst",
+    "trajectories_packed": 1000,
+    "total_tokens": 40995798,
+    "source_utf8_bytes": 158678810,
+    "utf8_bytes_per_token": 3.8706,
+    "num_shards": 1,
+    "shard_tokens_target": 100000000,
+    "role_token_counts": {
+      "ignore": 0,
+      "system_and_env": 24013622,
+      "think": 10600242,
+      "assistant_prose": 577790,
+      "tool_call_meta": 478438,
+      "tool_args": 5325706
+    },
+    "role_token_ratios": {
+      "ignore": 0.0,
+      "system_and_env": 0.585758,
+      "think": 0.258569,
+      "assistant_prose": 0.014094,
+      "tool_call_meta": 0.01167,
+      "tool_args": 0.129909
+    },
+    "elapsed_sec": 48.55,
+    "shards": [
+      {
+        "shard_index": 0,
+        "tokens_file": "heldout_000.bin.zst",
+        "roles_file": "heldout_000.role.bin.zst",
+        "num_tokens": 40995798,
+        "tokens_zst_bytes": 30182609,
+        "roles_zst_bytes": 455699,
+        "tokens_sha256": "eb8d3cebfb7c26f87ad2a60a2f6e712fd95e72caa62edea2e733d81d0ebcf13e",
+        "roles_sha256": "8fbb86ce8af26f0fd53637a640de00c6c94923fdb1281d8bb17e48cab8be65bc",
+        "role_token_counts": {
+          "ignore": 0,
+          "system_and_env": 24013622,
+          "think": 10600242,
+          "assistant_prose": 577790,
+          "tool_call_meta": 478438,
+          "tool_args": 5325706
+        }
+      }
+    ]
+  },
+  "train": {
+    "prefix": "train",
+    "source_file": "train_trajectories.jsonl.zst",
+    "skip_trajectories": 0,
+    "next_trajectory_index": 11318,
+    "trajectories_packed": 11318,
+    "total_tokens": 500000000,
+    "source_utf8_bytes": 1997347171,
+    "utf8_bytes_per_token": 3.9947,
+    "num_shards": 5,
+    "shard_tokens_target": 100000000,
+    "role_token_counts": {
+      "ignore": 0,
+      "system_and_env": 279814508,
+      "think": 138072560,
+      "assistant_prose": 7429915,
+      "tool_call_meta": 6530470,
+      "tool_args": 68152547
+    },
+    "role_token_ratios": {
+      "ignore": 0.0,
+      "system_and_env": 0.559629,
+      "think": 0.276145,
+      "assistant_prose": 0.01486,
+      "tool_call_meta": 0.013061,
+      "tool_args": 0.136305
+    },
+    "elapsed_sec": 664.0,
+    "shards": [
+      {
+        "shard_index": 0,
+        "tokens_file": "train_000.bin.zst",
+        "roles_file": "train_000.role.bin.zst",
+        "num_tokens": 100000000,
+        "tokens_zst_bytes": 79873343,
+        "roles_zst_bytes": 1216591,
+        "tokens_sha256": "b66d9519440de1352a3bc6bf76db735dcd81a50e0fd2278d8e44a2ef3e7b8d26",
+        "roles_sha256": "ae69a055c2ce28bde1cea79297115a8bce8d290afddc1bfed358c664970ce90f",
+        "role_token_counts": {
+          "ignore": 0,
+          "system_and_env": 54325858,
+          "think": 29796014,
+          "assistant_prose": 1439860,
+          "tool_call_meta": 1286600,
+          "tool_args": 13151668
+        }
+      },
+      {
+        "shard_index": 1,
+        "tokens_file": "train_001.bin.zst",
+        "roles_file": "train_001.role.bin.zst",
+        "num_tokens": 100000000,
+        "tokens_zst_bytes": 80434147,
+        "roles_zst_bytes": 1225134,
+        "tokens_sha256": "fc80e5c0cc253319ef861fc348c9bfe77631d693334edfbdca998b1ae41f7f54",
+        "roles_sha256": "f18c0ce2fdbe4e56692470e3d39befc3f428ec844dac8588908ab201af029a7b",
+        "role_token_counts": {
+          "ignore": 0,
+          "system_and_env": 54024595,
+          "think": 29948393,
+          "assistant_prose": 1424042,
+          "tool_call_meta": 1292272,
+          "tool_args": 13310698
+        }
+      },
+      {
+        "shard_index": 2,
+        "tokens_file": "train_002.bin.zst",
+        "roles_file": "train_002.role.bin.zst",
+        "num_tokens": 100000000,
+        "tokens_zst_bytes": 79757156,
+        "roles_zst_bytes": 1206994,
+        "tokens_sha256": "7267f00d87b536d135b392677f8dab0a2dd3d8a6fbfa16516ad5e7490b351f04",
+        "roles_sha256": "07bed1b2ee0070e4d23f52f1bfb2c538530b60e34d3b76d6ad0dc6755fd7bb59",
+        "role_token_counts": {
+          "ignore": 0,
+          "system_and_env": 53974252,
+          "think": 30150148,
+          "assistant_prose": 1405665,
+          "tool_call_meta": 1271330,
+          "tool_args": 13198605
+        }
+      },
+      {
+        "shard_index": 3,
+        "tokens_file": "train_003.bin.zst",
+        "roles_file": "train_003.role.bin.zst",
+        "num_tokens": 100000000,
+        "tokens_zst_bytes": 79282820,
+        "roles_zst_bytes": 1209751,
+        "tokens_sha256": "5a324c7bc6b788c69933e075c9e510e587a7cd423e943bcaad06b22ebc4a4f86",
+        "roles_sha256": "409b89e1cce30b088a225db7004d393773a8c2e95f938313ddfcc2993e79118a",
+        "role_token_counts": {
+          "ignore": 0,
+          "system_and_env": 54029435,
+          "think": 29980705,
+          "assistant_prose": 1389975,
+          "tool_call_meta": 1273482,
+          "tool_args": 13326403
+        }
+      },
+      {
+        "shard_index": 4,
+        "tokens_file": "train_004.bin.zst",
+        "roles_file": "train_004.role.bin.zst",
+        "num_tokens": 100000000,
+        "tokens_zst_bytes": 67221227,
+        "roles_zst_bytes": 1207281,
+        "tokens_sha256": "b4588553ef728cf0544666e87601dccb5bf2dcdcbe43b8c5a8a1b8a568fe9965",
+        "roles_sha256": "4d672561e39100ce983cd6fd8db0a7373f6f89e8af5b2d1c562051eb59ea4966",
+        "role_token_counts": {
+          "ignore": 0,
+          "system_and_env": 63460368,
+          "think": 18197300,
+          "assistant_prose": 1770373,
+          "tool_call_meta": 1406786,
+          "tool_args": 15165173
+        }
+      }
+    ]
+  }
+}

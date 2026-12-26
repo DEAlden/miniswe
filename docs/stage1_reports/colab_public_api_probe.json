@@ -1,0 +1,78 @@
+{
+  "probed_at_utc": "2026-12-26T01:40:26Z",
+  "results": [
+    {
+      "accelerator": "G4",
+      "api": "colaboratory.googleapis.com/v1beta",
+      "quota_project": "project-74466d44-394f-41de-8d2",
+      "assign_elapsed_sec": 32.95,
+      "error": {
+        "code": 9,
+        "message": "CreateAssignment: generic::resource_exhausted: assignWithRetry: after 1 retries: context deadline exceeded",
+        "details": [
+          {
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            "reason": "NO_RUNTIMES",
+            "domain": "colaboratory.googleapis.com"
+          }
+        ]
+      },
+      "post_runtimes": {},
+      "post_usage_raw": "Current balance: 4634.58 compute units\nUsage rate: 0.00/hr\nActive assignments: 0"
+    },
+    {
+      "accelerator": "H100",
+      "api": "colaboratory.googleapis.com/v1beta",
+      "quota_project": "project-74466d44-394f-41de-8d2",
+      "assign_elapsed_sec": 33.53,
+      "error": {
+        "code": 9,
+        "message": "CreateAssignment: generic::resource_exhausted: assignWithRetry: after 1 retries: context deadline exceeded",
+        "details": [
+          {
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            "reason": "NO_RUNTIMES",
+            "domain": "colaboratory.googleapis.com"
+          }
+        ]
+      },
+      "post_runtimes": {},
+      "post_usage_raw": "Current balance: 4634.58 compute units\nUsage rate: 0.00/hr\nActive assignments: 0"
+    },
+    {
+      "accelerator": "A100",
+      "shape": "SHAPE_STANDARD",
+      "api": "colaboratory.googleapis.com/v1beta",
+      "quota_project": "project-74466d44-394f-41de-8d2",
+      "assigned": false,
+      "assign_elapsed_sec": 32.96,
+      "error": {
+        "code": 9,
+        "message": "CreateAssignment: generic::resource_exhausted: assignWithRetry: after 1 retries: context deadline exceeded",
+        "details": [
+          {
+            "@type": "type.googleapis.com/google.rpc.ErrorInfo",
+            "reason": "NO_RUNTIMES",
+            "domain": "colaboratory.googleapis.com"
+          }
+        ]
+      },
+      "post_runtimes": {},
+      "post_usage_raw": "Current balance: 4634.58 compute units\nUsage rate: 0.00/hr\nActive assignments: 0"
+    },
+    {
+      "accelerator": "L4",
+      "shape": "SHAPE_STANDARD",
+      "api": "colaboratory.googleapis.com/v1beta",
+      "quota_project": "project-74466d44-394f-41de-8d2",
+      "assigned": true,
+      "assign_elapsed_sec": 3.55,
+      "runtime_name": "runtimes/probe-l4-ef9ec4",
+      "version": null,
+      "live_usage_raw": "Current balance: 4634.58 compute units\nUsage rate: 2.73/hr\nActive assignments: 1",
+      "post_runtimes": {},
+      "post_usage_raw": "Current balance: 4634.58 compute units\nUsage rate: 0.00/hr\nActive assignments: 0"
+    }
+  ],
+  "updated_at_utc": "2026-12-26T01:43:12Z"
+}

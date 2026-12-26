@@ -1,0 +1,48 @@
+{
+  "agentic_bpb": 4.748923,
+  "bpb_tool_args": 4.748923,
+  "bpb_tool_full": 4.398593,
+  "bpb_think": 3.453452,
+  "bpb_assistant_prose": 2.772022,
+  "bpb_system_and_env": 4.065953,
+  "bpb_all": 3.957534,
+  "total_evaluated_tokens": 4095,
+  "total_evaluated_utf8_bytes": 15594,
+  "per_role": {
+    "system_and_env": {
+      "bpb": 4.065953,
+      "bits": 47624.5091,
+      "utf8_bytes": 11713,
+      "tokens": 3166
+    },
+    "think": {
+      "bpb": 3.453452,
+      "bits": 10633.1776,
+      "utf8_bytes": 3079,
+      "tokens": 701
+    },
+    "assistant_prose": {
+      "bpb": 2.772022,
+      "bits": 121.969,
+      "utf8_bytes": 44,
+      "tokens": 8
+    },
+    "tool_call_meta": {
+      "bpb": 3.594356,
+      "bits": 826.702,
+      "utf8_bytes": 230,
+      "tokens": 54
+    },
+    "tool_args": {
+      "bpb": 4.748923,
+      "bits": 2507.4313,
+      "utf8_bytes": 528,
+      "tokens": 166
+    }
+  },
+  "elapsed_sec": 19.54,
+  "arch": "ablation",
+  "experiment_id": "A0",
+  "prefix": "val",
+  "seq_len": 512
+}

@@ -1,0 +1,88 @@
+name: ablation_100m
+description: "100.7M non-embedding / ~125.9M total frontier architecture ablation config (3.0B tokens, ~29.8 non-emb TPP)"
+
+model:
+  d_model: 768
+  n_layers: 16
+  n_heads: 12
+  n_kv_heads: 4
+  head_dim: 64
+  d_ff: 2048
+  vocab_size: 32768
+  tie_word_embeddings: true
+  norm: rmsnorm
+  qk_norm: true
+  use_rope: true
+  rope_theta: 500000.0
+  global_rope_fraction: 1.0
+  # Default baseline E0 uses full causal GQA; E7/E13 override to 3:1 sliding window
+  sliding_window: null
+  global_layer_interval: null
+  # Single-variable frontier toggles (E1..E15)
+  use_gated_attention: false
+  use_short_conv: false
+  short_conv_kernel: 4
+  use_canon_layers: false
+  canon_kernel: 4
+  use_shared_kv: false
+  shared_kv_top_layers: 4
+  use_gdn: false
+  gdn_layer_interval: 4
+  gdn_chunk_size: 64
+  use_block_attnres: false
+  attnres_block_size: 4
+  attnres_num_heads: 1
+  use_mhc: false
+  mhc_streams: 4
+  mhc_sinkhorn_iters: 20
+  use_engram: false
+  engram_layers: [2, 6]
+  engram_num_heads: 4
+  engram_head_dim: 64
+  engram_table_size: 21377
+  use_ple: false
+  ple_dim: 32
+  use_mtp: false
+  mtp_loss_weight: 0.3
+  loop_num_passes: 1
+  use_mla: false
+
+loss_weights:
+  tool_args: 1.0
+  think: 0.5
+  assistant_prose: 0.5
+  system_and_tool_response: 0.05
+
+training:
+  context_length: 4096
+  total_tokens: 3000000000
+  global_batch_tokens: 262144
+  optimizer: adamw
+  peak_lr: 5.0e-4
+  min_lr: 0.0
+  warmup_ratio: 0.02
+  decay_ratio: 0.15
+  schedule: wsd
+  weight_decay: 0.1
+  dtype: bfloat16
+  seeds: [42, 137]
+  noise_check_tokens: 1000000000
+
+long_range_showdown:
+  context_length: 16384
+  total_tokens: 3000000000
+
+scaling_ladder:
+  rungs:
+    - name: "31m"
+      config: "configs/ablation_31m.yaml"
+      non_emb_params_approx: 31500000
+      tokens: 1000000000
+    - name: "100m"
+      config: "configs/ablation_100m.yaml"
+      non_emb_params_approx: 100700000
+      tokens: 3000000000
+    - name: "340m"
+      config: "configs/mainline_340m.yaml"
+      non_emb_params_approx: 339800000
+      tokens: 10000000000
