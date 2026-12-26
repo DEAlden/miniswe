@@ -18,6 +18,7 @@ import dataclasses
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -30,6 +31,7 @@ from typing import Any, Callable
 PUBLIC_API_BASE = "https://colaboratory.googleapis.com"
 DEFAULT_QUOTA_PROJECT = os.environ.get("COLAB_QUOTA_PROJECT", "project-74466d44-394f-41de-8d2")
 HIGH_MEM_ONLY_ACCELERATORS = frozenset({"L4", "V5E1", "V6E1"})
+DEFAULT_DETACHED_GPU_ORDER = ("A100", "L4")
 
 _BALANCE_RE = re.compile(r"Current balance:\s*([0-9]+(?:\.[0-9]+)?)\s*compute units", re.IGNORECASE)
 _RATE_RE = re.compile(r"Usage rate:\s*([0-9]+(?:\.[0-9]+)?)/hr", re.IGNORECASE)
@@ -71,6 +73,35 @@ def parse_usage_text(text: str) -> dict[str, Any]:
     }
 
 
+def resolve_gpu_candidates(
+    gpu: str,
+    fallback_gpus: list[str] | tuple[str, ...] | None = None,
+    *,
+    no_fallback: bool = False,
+) -> list[str]:
+    """Resolve an ordered, deduplicated list of GPU candidates for single-shot allocation."""
+    raw = gpu.strip()
+    if raw.lower() == "auto":
+        base = list(DEFAULT_DETACHED_GPU_ORDER)
+    elif "," in raw:
+        base = [g.strip().upper() for g in raw.split(",") if g.strip()]
+    else:
+        base = [raw.upper()] if raw else []
+
+    if not no_fallback and fallback_gpus:
+        base.extend(g.strip().upper() for g in fallback_gpus if g and g.strip())
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for g in base:
+        if g not in seen:
+            seen.add(g)
+            out.append(g)
+    if not out:
+        raise ValueError("At least one GPU candidate must be specified.")
+    return out
+
+
 def build_runtime_spec(gpu: str, *, high_mem: bool = False) -> dict[str, str]:
     """Build a Public API `runtimeSpec` dict for the requested accelerator and memory shape."""
     acc = gpu.strip().upper()
@@ -107,6 +138,55 @@ def extract_operation_error_reason(err: dict[str, Any] | None) -> str | None:
     return None
 
 
+def _resolve_colab_bin(colab_bin: str = "colab") -> str:
+    """Resolve the `colab` executable, falling back to `~/.local/bin/colab`."""
+    found = shutil.which(colab_bin)
+    if found:
+        return found
+    candidate = Path.home() / ".local" / "bin" / colab_bin
+    if candidate.is_file():
+        return str(candidate)
+    return colab_bin
+
+
+def _sanitize_log_text(text: str, extra_secrets: list[str] | None = None) -> str:
+    """Redact HF_TOKEN and any provided secret values from log text before displaying or saving."""
+    if not text:
+        return ""
+    secrets: list[str] = []
+    for env_key in ("HF_TOKEN", "HF_TOKEN_DEALDEN"):
+        val = os.environ.get(env_key)
+        if val:
+            secrets.append(val)
+    if extra_secrets:
+        secrets.extend(s for s in extra_secrets if s)
+    out = text
+    for sec in secrets:
+        if len(sec) >= 6:
+            out = out.replace(sec, "[REDACTED]")
+    return out
+
+
+def _download_remote_file(contents: Any, remote_path: str, local_path: Path) -> bool:
+    """Download a file from Colab Contents API, retrying without `/content/` prefix on 404."""
+    local_path.parent.mkdir(parents=True, exist_ok=True)
+    candidates = [remote_path]
+    if remote_path.startswith("/content/"):
+        candidates.append(remote_path.removeprefix("/content/"))
+    for idx, rp in enumerate(candidates):
+        try:
+            contents.download(rp, str(local_path))
+            return True
+        except FileNotFoundError:
+            if idx + 1 < len(candidates):
+                continue
+            return False
+        except Exception as exc:
+            print(f"[colab-public] Note: could not download {rp}: {exc}", flush=True)
+            return False
+    return False
+
+
 @dataclasses.dataclass
 class RuntimeHandle:
     """In-memory connection handle for an active Colab runtime (never serialized to disk)."""
@@ -122,8 +202,9 @@ class RuntimeHandle:
 
 
 def _default_usage_fn(colab_bin: str = "colab") -> dict[str, Any]:
+    resolved = _resolve_colab_bin(colab_bin)
     proc = subprocess.run(
-        [colab_bin, "--auth", "oauth2", "usage"],
+        [resolved, "--auth", "oauth2", "usage"],
         capture_output=True,
         text=True,
         timeout=60.0,
@@ -398,6 +479,91 @@ class ColabPublicAPIClient:
         )
         return handle, meta
 
+    def create_runtime_with_fallback(
+        self,
+        gpu_candidates: list[str],
+        *,
+        prefix: str,
+        high_mem: bool = False,
+    ) -> tuple[RuntimeHandle | None, dict[str, Any]]:
+        """Try each GPU candidate strictly once in order; abort immediately on TOO_MANY_ACTIVE_RUNTIMES."""
+        attempts: list[dict[str, Any]] = []
+        last_meta: dict[str, Any] = {
+            "assigned": False,
+            "gpu_assigned": None,
+            "error": "No GPU candidates provided",
+            "error_reason": None,
+            "allocation_attempts": attempts,
+        }
+        for gpu in gpu_candidates:
+            print(
+                f"[colab-public] Requesting single-shot {gpu} runtime on {self.quota_project}...",
+                flush=True,
+            )
+            handle, meta = self.create_runtime_once(
+                gpu,
+                runtime_id=make_runtime_id(f"{prefix}-{gpu.lower()}"),
+                high_mem=high_mem,
+            )
+            attempts.append(
+                {
+                    "gpu": gpu,
+                    "assigned": bool(handle is not None),
+                    "assign_elapsed_sec": meta.get("assign_elapsed_sec"),
+                    "runtime_name": meta.get("runtime_name"),
+                    "error_reason": meta.get("error_reason"),
+                    "error": meta.get("error"),
+                }
+            )
+            last_meta = dict(meta)
+            last_meta["allocation_attempts"] = attempts
+            if handle is not None:
+                last_meta["gpu_assigned"] = gpu
+                return handle, last_meta
+            print(
+                f"[colab-public] {gpu} allocation did not succeed: "
+                f"reason={meta.get('error_reason')} elapsed={meta.get('assign_elapsed_sec')}s",
+                flush=True,
+            )
+            if meta.get("error_reason") == "TOO_MANY_ACTIVE_RUNTIMES":
+                break
+        last_meta["gpu_assigned"] = None
+        return None, last_meta
+
+    def get_runtime_handle(self, runtime_name: str | None = None) -> RuntimeHandle | None:
+        """Reconnect to an active runtime via GET /v1beta/runtimes without storing proxy tokens on disk."""
+        runtimes = self.list_runtimes()
+        chosen: dict[str, Any] | None = None
+        if runtime_name:
+            target_short = runtime_name.removeprefix("runtimes/")
+            for rt in runtimes:
+                name = str(rt.get("name") or "")
+                if name == runtime_name or name.removeprefix("runtimes/") == target_short:
+                    chosen = rt
+                    break
+        elif len(runtimes) == 1:
+            chosen = runtimes[0]
+
+        if not chosen:
+            return None
+        conn = chosen.get("connectionInfo") or {}
+        url = conn.get("url")
+        token = conn.get("token")
+        rt_name = str(chosen.get("name") or runtime_name or "")
+        if not url or not token or not rt_name:
+            return None
+        spec = chosen.get("runtimeSpec") or {}
+        return RuntimeHandle(
+            name=rt_name,
+            url=url,
+            token=token,
+            endpoint=conn.get("endpoint") or rt_name.removeprefix("runtimes/"),
+            expire_time=conn.get("expireTime"),
+            version=chosen.get("version"),
+            accelerator=spec.get("accelerator", "NONE"),
+            shape=spec.get("shape", "SHAPE_STANDARD"),
+        )
+
     def delete_runtime(self, runtime_name: str, *, wait_sec: float = 30.0) -> dict[str, Any]:
         """Delete a single runtime cleanly via `DELETE /v1beta/{runtime_name}?allowMissing=true`."""
         path = f"/v1beta/{runtime_name.lstrip('/')}"
@@ -541,6 +707,8 @@ class ColabPublicAPIClient:
         run_name: str,
         pretrain_args: list[str],
         local_output_dir: Path,
+        fallback_gpus: list[str] | None = None,
+        no_fallback: bool = False,
         high_mem: bool = False,
         exec_timeout_sec: float = 0.0,
     ) -> dict[str, Any]:
@@ -549,17 +717,21 @@ class ColabPublicAPIClient:
         if not hf_token:
             raise RuntimeError("HF_TOKEN environment variable is required to pass to Colab for HF shard/ckpt sync.")
 
+        gpu_candidates = resolve_gpu_candidates(gpu, fallback_gpus, no_fallback=no_fallback)
         local_output_dir.mkdir(parents=True, exist_ok=True)
         remote_run_dir = _resolve_remote_run_dir(run_name, pretrain_args)
 
         sess_rep: dict[str, Any] = {
             "run_name": run_name,
             "gpu": gpu,
+            "gpu_candidates": gpu_candidates,
+            "gpu_assigned": None,
             "high_mem": high_mem,
             "api": "colaboratory.googleapis.com/v1beta",
             "quota_project": self.quota_project,
             "assigned": False,
             "assign_elapsed_sec": None,
+            "allocation_attempts": [],
             "runtime_name": None,
             "hardware": None,
             "cu_per_hr": None,
@@ -582,22 +754,18 @@ class ColabPublicAPIClient:
         old_sigint = signal.signal(signal.SIGINT, _on_sig)
 
         try:
-            print(f"[colab-public] Requesting single-shot {gpu} runtime on {self.quota_project}...", flush=True)
-            handle, meta = self.create_runtime_once(
-                gpu,
-                runtime_id=make_runtime_id(f"mswe-{run_name[:12]}"),
+            handle, meta = self.create_runtime_with_fallback(
+                gpu_candidates,
+                prefix=f"mswe-{run_name[:12]}",
                 high_mem=high_mem,
             )
-            sess_rep["assign_elapsed_sec"] = meta["assign_elapsed_sec"]
-            sess_rep["runtime_name"] = meta["runtime_name"]
-            sess_rep["error"] = meta["error"]
-            sess_rep["error_reason"] = meta["error_reason"]
+            sess_rep["assign_elapsed_sec"] = meta.get("assign_elapsed_sec")
+            sess_rep["runtime_name"] = meta.get("runtime_name")
+            sess_rep["gpu_assigned"] = meta.get("gpu_assigned")
+            sess_rep["allocation_attempts"] = meta.get("allocation_attempts", [])
+            sess_rep["error"] = meta.get("error")
+            sess_rep["error_reason"] = meta.get("error_reason")
             if handle is None:
-                print(
-                    f"[colab-public] Allocation did not succeed: reason={meta['error_reason']} "
-                    f"elapsed={meta['assign_elapsed_sec']}s",
-                    flush=True,
-                )
                 return sess_rep
 
             active_ref["name"] = handle.name
@@ -606,7 +774,7 @@ class ColabPublicAPIClient:
             live_usage = self.get_usage()
             sess_rep["cu_per_hr"] = live_usage.get("usage_rate_per_hr")
             print(
-                f"[colab-public] Assigned {handle.name} in {meta['assign_elapsed_sec']}s "
+                f"[colab-public] Assigned {handle.name} ({sess_rep['gpu_assigned']}) in {meta['assign_elapsed_sec']}s "
                 f"(live rate: {sess_rep['cu_per_hr']} CU/hr)",
                 flush=True,
             )
@@ -664,11 +832,8 @@ class ColabPublicAPIClient:
             for fname in ("run_summary.json", "metrics.jsonl"):
                 remote_file = f"{remote_run_dir}/{fname}"
                 local_file = local_output_dir / fname
-                try:
-                    contents.download(remote_file, str(local_file))
+                if _download_remote_file(contents, remote_file, local_file):
                     sess_rep["downloaded_files"].append(fname)
-                except Exception as exc:
-                    print(f"[colab-public] Note: could not download {remote_file}: {exc}", flush=True)
 
             summary_path = local_output_dir / "run_summary.json"
             if summary_path.exists():
@@ -694,6 +859,598 @@ class ColabPublicAPIClient:
             )
         return sess_rep
 
+    @staticmethod
+    def _load_job_file(job_file: Path | None) -> dict[str, Any]:
+        if job_file and job_file.exists():
+            return json.loads(job_file.read_text(encoding="utf-8"))
+        return {}
+
+    @staticmethod
+    def _write_json_safe(path: Path, payload: dict[str, Any]) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    @staticmethod
+    def _extract_marked_json(outputs: list[dict[str, Any]], marker: str) -> dict[str, Any] | None:
+        chunks: list[str] = []
+        for out in outputs:
+            if out.get("output_type") == "stream":
+                chunks.append(out.get("text", ""))
+        text = "".join(chunks)
+        for line in reversed(text.splitlines()):
+            if line.startswith(marker):
+                return json.loads(line.split(marker, 1)[1])
+        return None
+
+    def start_pretrain(
+        self,
+        *,
+        archive_path: Path,
+        gpu_candidates: list[str],
+        run_name: str,
+        pretrain_args: list[str],
+        local_output_dir: Path,
+        high_mem: bool = False,
+        job_file: Path | None = None,
+    ) -> dict[str, Any]:
+        """Provision a GPU runtime (single-shot per candidate), launch detached training, and detach cleanly."""
+        hf_token = os.environ.get("HF_TOKEN")
+        if not hf_token:
+            raise RuntimeError("HF_TOKEN environment variable is required to pass to Colab for HF shard/ckpt sync.")
+
+        local_output_dir.mkdir(parents=True, exist_ok=True)
+        job_path = job_file or (local_output_dir / "colab_job.json")
+        remote_run_dir = _resolve_remote_run_dir(run_name, pretrain_args)
+        remote_log_path = f"{remote_run_dir}/colab_train.log"
+        remote_launcher_log = f"{remote_run_dir}/colab_launcher.log"
+        remote_pid_path = f"{remote_run_dir}/colab_train.pid"
+        remote_rc_path = f"{remote_run_dir}/colab_train.rc"
+        remote_done_path = f"{remote_run_dir}/colab_train.done"
+        remote_runner_path = f"{remote_run_dir}/_detached_runner.py"
+
+        job_record: dict[str, Any] = {
+            "run_name": run_name,
+            "api": "colaboratory.googleapis.com/v1beta",
+            "quota_project": self.quota_project,
+            "gpu_requested": gpu_candidates,
+            "gpu_assigned": None,
+            "high_mem": high_mem,
+            "assigned": False,
+            "started": False,
+            "assign_elapsed_sec": None,
+            "allocation_attempts": [],
+            "runtime_name": None,
+            "remote_run_dir": remote_run_dir,
+            "remote_log_path": remote_log_path,
+            "remote_pid_path": remote_pid_path,
+            "remote_rc_path": remote_rc_path,
+            "remote_done_path": remote_done_path,
+            "pid": None,
+            "cu_per_hr": None,
+            "hardware": None,
+            "started_at_utc": None,
+            "local_output_dir": str(local_output_dir),
+            "pretrain_args": list(pretrain_args),
+            "stopped": False,
+            "error": None,
+            "error_reason": None,
+            "post_stop_usage": None,
+        }
+
+        handle: RuntimeHandle | None = None
+        runtime: Any = None
+        try:
+            handle, meta = self.create_runtime_with_fallback(
+                gpu_candidates,
+                prefix=f"mswe-{run_name[:10]}",
+                high_mem=high_mem,
+            )
+            job_record["assign_elapsed_sec"] = meta.get("assign_elapsed_sec")
+            job_record["runtime_name"] = meta.get("runtime_name")
+            job_record["gpu_assigned"] = meta.get("gpu_assigned")
+            job_record["allocation_attempts"] = meta.get("allocation_attempts", [])
+            job_record["error"] = meta.get("error")
+            job_record["error_reason"] = meta.get("error_reason")
+            if handle is None:
+                return job_record
+
+            job_record["assigned"] = True
+            self._sleep(1.0)
+            live_usage = self.get_usage()
+            job_record["cu_per_hr"] = live_usage.get("usage_rate_per_hr")
+            print(
+                f"[colab-public] Assigned {handle.name} ({job_record['gpu_assigned']}) in "
+                f"{meta.get('assign_elapsed_sec')}s (live rate: {job_record['cu_per_hr']} CU/hr)",
+                flush=True,
+            )
+
+            contents = self._contents_factory(handle)
+            print(f"[colab-public] Uploading code archive ({archive_path.stat().st_size:,} bytes)...", flush=True)
+            contents.upload(str(archive_path), "/content/miniswe_code.tar.gz")
+
+            runtime = self._runtime_factory(handle)
+            job_record["hardware"] = self._probe_hardware(runtime)
+            print(f"[colab-public] Hardware: {json.dumps(job_record['hardware'])}", flush=True)
+
+            # _detached_runner.py contains NO secrets; HF_TOKEN is passed solely via subprocess env in memory.
+            runner_code = (
+                "import datetime, json, os, signal, subprocess, sys\n"
+                f"RUN_DIR = {remote_run_dir!r}\n"
+                f"LOG_PATH = {remote_log_path!r}\n"
+                f"RC_PATH = {remote_rc_path!r}\n"
+                f"DONE_PATH = {remote_done_path!r}\n"
+                f"CMD = [sys.executable, '-u', '-m', 'train.01_pretrain', *{pretrain_args!r}]\n"
+                "os.makedirs(RUN_DIR, exist_ok=True)\n"
+                "child = None\n"
+                "def _forward_sig(signum, _frame):\n"
+                "    if child is not None and child.poll() is None:\n"
+                "        try:\n"
+                "            child.terminate()\n"
+                "        except Exception:\n"
+                "            pass\n"
+                "signal.signal(signal.SIGTERM, _forward_sig)\n"
+                "signal.signal(signal.SIGINT, _forward_sig)\n"
+                "rc = 1\n"
+                "try:\n"
+                "    with open(LOG_PATH, 'a', encoding='utf-8', buffering=1) as lf:\n"
+                "        lf.write(f'[detached-runner] Starting: {\" \".join(CMD)}\\n')\n"
+                "        lf.flush()\n"
+                "        child = subprocess.Popen(\n"
+                "            CMD,\n"
+                "            cwd='/content/miniswe',\n"
+                "            stdin=subprocess.DEVNULL,\n"
+                "            stdout=lf,\n"
+                "            stderr=subprocess.STDOUT,\n"
+                "            env=os.environ.copy(),\n"
+                "        )\n"
+                "        rc = int(child.wait())\n"
+                "        lf.write(f'[detached-runner] Exited with rc={rc}\\n')\n"
+                "        lf.flush()\n"
+                "finally:\n"
+                "    with open(RC_PATH, 'w', encoding='utf-8') as rf:\n"
+                "        rf.write(f'{rc}\\n')\n"
+                "    done_obj = {\n"
+                "        'returncode': rc,\n"
+                "        'finished_at_utc': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),\n"
+                "    }\n"
+                "    with open(DONE_PATH, 'w', encoding='utf-8') as df:\n"
+                "        json.dump(done_obj, df, indent=2)\n"
+                "        df.write('\\n')\n"
+                "sys.exit(rc)\n"
+            )
+
+            launch_script = (
+                "import json, os, subprocess, sys, tarfile, time\n"
+                "os.makedirs('/content/miniswe', exist_ok=True)\n"
+                "archive = '/content/miniswe_code.tar.gz'\n"
+                "if not os.path.exists(archive) and os.path.exists('/miniswe_code.tar.gz'):\n"
+                "    archive = '/miniswe_code.tar.gz'\n"
+                "with tarfile.open(archive, 'r:gz') as tf:\n"
+                "    tf.extractall('/content/miniswe')\n"
+                "os.chdir('/content/miniswe')\n"
+                f"run_dir = {remote_run_dir!r}\n"
+                "os.makedirs(run_dir, exist_ok=True)\n"
+                "pip_proc = subprocess.run(\n"
+                "    [sys.executable, '-m', 'pip', 'install', '-q', 'tokenizers>=0.21,<1.0', 'zstandard', 'pyyaml', 'huggingface-hub>=2.0', 'hf-xet', 'tqdm'],\n"
+                "    capture_output=True, text=True,\n"
+                ")\n"
+                "if pip_proc.returncode != 0:\n"
+                "    tail = (pip_proc.stdout + '\\n' + pip_proc.stderr)[-1500:]\n"
+                "    print('LAUNCH_JSON:' + json.dumps({'started': False, 'error': 'pip install failed', 'returncode': pip_proc.returncode, 'log_tail': tail}), flush=True)\n"
+                "    sys.exit(0)\n"
+                f"for p in ({remote_rc_path!r}, {remote_done_path!r}):\n"
+                "    if os.path.exists(p):\n"
+                "        os.remove(p)\n"
+                f"runner_path = {remote_runner_path!r}\n"
+                f"with open(runner_path, 'w', encoding='utf-8') as rf:\n"
+                f"    rf.write({runner_code!r})\n"
+                "env = os.environ.copy()\n"
+                f"env['HF_TOKEN'] = {hf_token!r}\n"
+                "env['PYTHONPATH'] = '/content/miniswe'\n"
+                "env['PYTHONUNBUFFERED'] = '1'\n"
+                f"launcher_lf = open({remote_launcher_log!r}, 'ab')\n"
+                "proc = subprocess.Popen(\n"
+                "    [sys.executable, '-u', runner_path],\n"
+                "    cwd='/content/miniswe',\n"
+                "    env=env,\n"
+                "    stdin=subprocess.DEVNULL,\n"
+                "    stdout=launcher_lf,\n"
+                "    stderr=subprocess.STDOUT,\n"
+                "    start_new_session=True,\n"
+                "    close_fds=True,\n"
+                ")\n"
+                "launcher_lf.close()\n"
+                f"with open({remote_pid_path!r}, 'w', encoding='utf-8') as pf:\n"
+                "    pf.write(f'{proc.pid}\\n')\n"
+                "time.sleep(1.5)\n"
+                "poll_rc = proc.poll()\n"
+                "if poll_rc is not None and poll_rc != 0:\n"
+                "    log_tail = ''\n"
+                f"    for lp in ({remote_log_path!r}, {remote_launcher_log!r}):\n"
+                "        if os.path.exists(lp):\n"
+                "            with open(lp, 'r', encoding='utf-8', errors='replace') as lf:\n"
+                "                log_tail += lf.read()[-1500:]\n"
+                "    print('LAUNCH_JSON:' + json.dumps({'started': False, 'pid': proc.pid, 'returncode': poll_rc, 'log_tail': log_tail[-1500:]}), flush=True)\n"
+                "else:\n"
+                "    print('LAUNCH_JSON:' + json.dumps({'started': True, 'pid': proc.pid, 'returncode': poll_rc}), flush=True)\n"
+            )
+
+            outputs = runtime.execute_code(launch_script, timeout=300.0)
+            launch_info = self._extract_marked_json(outputs, "LAUNCH_JSON:")
+            if not launch_info or not launch_info.get("started"):
+                sanitized_tail = _sanitize_log_text(
+                    str((launch_info or {}).get("log_tail") or ""),
+                    [handle.token],
+                )
+                err_msg = (launch_info or {}).get("error") or "Detached launcher failed to start"
+                if sanitized_tail:
+                    err_msg = f"{err_msg}: {sanitized_tail}"
+                raise RuntimeError(err_msg)
+
+            job_record["started"] = True
+            job_record["pid"] = int(launch_info["pid"])
+            job_record["started_at_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            job_record["error"] = None
+            job_record["error_reason"] = None
+            self._write_json_safe(job_path, job_record)
+            print(
+                f"[colab-public] Detached training started: runtime={handle.name} "
+                f"gpu={job_record['gpu_assigned']} pid={job_record['pid']} job_file={job_path}",
+                flush=True,
+            )
+            return job_record
+        except BaseException as exc:
+            job_record["error"] = _sanitize_log_text(
+                f"{type(exc).__name__}: {exc}",
+                [handle.token] if handle else None,
+            )
+            if handle is not None:
+                print("[colab-public] Launch failed; tearing down runtime to avoid CU leak...", flush=True)
+                if runtime is not None:
+                    try:
+                        runtime.stop()
+                    except Exception:
+                        pass
+                    runtime = None
+                job_record["post_stop_usage"] = self.stop_all_and_verify_zero(handle.name)
+                job_record["stopped"] = bool(job_record["post_stop_usage"].get("zero_verified"))
+            job_record["started"] = False
+            self._write_json_safe(job_path, job_record)
+            return job_record
+        finally:
+            if runtime is not None:
+                try:
+                    # shutdown_kernel=False keeps the remote VM and detached process alive.
+                    runtime.stop()
+                except Exception:
+                    pass
+
+    def get_detached_status(
+        self,
+        *,
+        runtime_name: str | None = None,
+        remote_run_dir: str | None = None,
+        pid: int | None = None,
+        job_file: Path | None = None,
+        tail_lines: int = 40,
+        download_logs: bool = False,
+        local_output_dir: Path | None = None,
+    ) -> dict[str, Any]:
+        """Reconnect to an active runtime via GET /v1beta/runtimes and inspect detached job status."""
+        job = self._load_job_file(job_file)
+        rt_name = runtime_name or job.get("runtime_name")
+        run_dir = remote_run_dir or job.get("remote_run_dir")
+        job_pid = pid if pid is not None else job.get("pid")
+        out_dir = local_output_dir or (Path(job["local_output_dir"]) if job.get("local_output_dir") else None)
+
+        usage = self.get_usage()
+        handle = self.get_runtime_handle(rt_name)
+        if handle is None:
+            res: dict[str, Any] = {
+                "run_name": job.get("run_name"),
+                "runtime_name": rt_name,
+                "runtime_alive": False,
+                "state": "gone",
+                "usage": usage,
+                "checked_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            if job_file and job:
+                job["last_status"] = res
+                self._write_json_safe(job_file, job)
+            return res
+
+        if not run_dir:
+            run_dir = f"/content/miniswe/runs/{job.get('run_name') or 'run'}"
+        remote_log_path = f"{run_dir}/colab_train.log"
+        remote_pid_path = f"{run_dir}/colab_train.pid"
+        remote_rc_path = f"{run_dir}/colab_train.rc"
+        remote_done_path = f"{run_dir}/colab_train.done"
+        remote_metrics_path = f"{run_dir}/metrics.jsonl"
+        remote_summary_path = f"{run_dir}/run_summary.json"
+
+        status_script = (
+            "import json, os, subprocess\n"
+            f"pid = {job_pid!r}\n"
+            f"if pid is None and os.path.exists({remote_pid_path!r}):\n"
+            "    try:\n"
+            f"        pid = int(open({remote_pid_path!r}).read().strip())\n"
+            "    except Exception:\n"
+            "        pid = None\n"
+            "alive = False\n"
+            "if pid is not None:\n"
+            "    try:\n"
+            "        os.kill(int(pid), 0)\n"
+            "        stat_path = f'/proc/{int(pid)}/stat'\n"
+            "        if os.path.exists(stat_path):\n"
+            "            st = open(stat_path).read().split(') ', 1)[1].split()[0]\n"
+            "            alive = (st != 'Z')\n"
+            "        else:\n"
+            "            alive = True\n"
+            "    except OSError:\n"
+            "        alive = False\n"
+            "done_info = None\n"
+            f"if os.path.exists({remote_done_path!r}):\n"
+            "    try:\n"
+            f"        done_info = json.load(open({remote_done_path!r}, encoding='utf-8'))\n"
+            "    except Exception:\n"
+            "        done_info = None\n"
+            "rc = done_info.get('returncode') if isinstance(done_info, dict) else None\n"
+            f"if rc is None and os.path.exists({remote_rc_path!r}):\n"
+            "    try:\n"
+            f"        rc = int(open({remote_rc_path!r}).read().strip())\n"
+            "    except Exception:\n"
+            "        rc = None\n"
+            "summary = None\n"
+            f"if os.path.exists({remote_summary_path!r}):\n"
+            "    try:\n"
+            f"        summary = json.load(open({remote_summary_path!r}, encoding='utf-8'))\n"
+            "    except Exception:\n"
+            "        summary = None\n"
+            "latest_metric = None\n"
+            "metric_count = 0\n"
+            f"if os.path.exists({remote_metrics_path!r}):\n"
+            f"    with open({remote_metrics_path!r}, 'r', encoding='utf-8', errors='replace') as mf:\n"
+            "        for line in mf:\n"
+            "            s = line.strip()\n"
+            "            if not s:\n"
+            "                continue\n"
+            "            metric_count += 1\n"
+            "            try:\n"
+            "                latest_metric = json.loads(s)\n"
+            "            except Exception:\n"
+            "                pass\n"
+            "log_tail = ''\n"
+            f"if os.path.exists({remote_log_path!r}):\n"
+            f"    with open({remote_log_path!r}, 'r', encoding='utf-8', errors='replace') as lf:\n"
+            "        lines = lf.read().splitlines()\n"
+            f"        log_tail = '\\n'.join(lines[-{max(1, int(tail_lines))}:])\n"
+            "gpu_tel = None\n"
+            "try:\n"
+            "    p = subprocess.run(\n"
+            "        ['nvidia-smi', '--query-gpu=utilization.gpu,memory.used,memory.total', '--format=csv,noheader,nounits'],\n"
+            "        capture_output=True, text=True, timeout=10,\n"
+            "    )\n"
+            "    if p.returncode == 0 and p.stdout.strip():\n"
+            "        parts = [x.strip() for x in p.stdout.strip().splitlines()[0].split(',')]\n"
+            "        if len(parts) == 3:\n"
+            "            gpu_tel = {'util_pct': float(parts[0]), 'mem_used_mib': float(parts[1]), 'mem_total_mib': float(parts[2])}\n"
+            "except Exception:\n"
+            "    gpu_tel = None\n"
+            "out = {\n"
+            "    'pid': pid,\n"
+            "    'process_alive': alive,\n"
+            "    'done_info': done_info,\n"
+            "    'returncode': rc,\n"
+            "    'summary': summary,\n"
+            "    'latest_metric': latest_metric,\n"
+            "    'metric_count': metric_count,\n"
+            "    'log_tail': log_tail,\n"
+            "    'gpu_telemetry': gpu_tel,\n"
+            "}\n"
+            "print('STATUS_JSON:' + json.dumps(out), flush=True)\n"
+        )
+
+        runtime: Any = None
+        downloaded: list[str] = []
+        try:
+            runtime = self._runtime_factory(handle)
+            outputs = runtime.execute_code(status_script, timeout=60.0)
+            info = self._extract_marked_json(outputs, "STATUS_JSON:") or {}
+            log_tail = _sanitize_log_text(str(info.get("log_tail") or ""), [handle.token])
+            done_info = info.get("done_info")
+            rc = info.get("returncode")
+            summary = info.get("summary")
+            alive = bool(info.get("process_alive"))
+
+            if alive and not done_info:
+                state = "running"
+            elif (isinstance(summary, dict) and summary.get("completed")) or rc == 0:
+                state = "completed"
+            elif rc not in (None, 0):
+                state = "failed"
+            else:
+                state = "stopped"
+
+            if download_logs and out_dir is not None:
+                contents = self._contents_factory(handle)
+                for fname in ("metrics.jsonl", "colab_train.log", "run_summary.json"):
+                    local_file = out_dir / fname
+                    if _download_remote_file(contents, f"{run_dir}/{fname}", local_file):
+                        downloaded.append(fname)
+                        if fname == "colab_train.log":
+                            sanitized = _sanitize_log_text(
+                                local_file.read_text(encoding="utf-8", errors="replace"),
+                                [handle.token],
+                            )
+                            local_file.write_text(sanitized, encoding="utf-8")
+
+            res = {
+                "run_name": job.get("run_name"),
+                "runtime_name": handle.name,
+                "runtime_alive": True,
+                "gpu_assigned": job.get("gpu_assigned") or handle.accelerator,
+                "pid": info.get("pid"),
+                "process_alive": alive,
+                "state": state,
+                "returncode": rc,
+                "done_info": done_info,
+                "metric_count": info.get("metric_count", 0),
+                "latest_metric": info.get("latest_metric"),
+                "gpu_telemetry": info.get("gpu_telemetry"),
+                "summary": summary,
+                "log_tail": log_tail,
+                "downloaded_files": downloaded,
+                "usage": usage,
+                "checked_at_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            if job_file and job:
+                job["last_status"] = {k: v for k, v in res.items() if k != "log_tail"}
+                self._write_json_safe(job_file, job)
+            return res
+        finally:
+            if runtime is not None:
+                try:
+                    runtime.stop()
+                except Exception:
+                    pass
+
+    def collect_and_stop(
+        self,
+        *,
+        runtime_name: str | None = None,
+        remote_run_dir: str | None = None,
+        pid: int | None = None,
+        local_output_dir: Path | None = None,
+        job_file: Path | None = None,
+        grace_sec: float = 120.0,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Gracefully stop (unless force=True), download artifacts, destroy runtime, and verify zero usage."""
+        job = self._load_job_file(job_file)
+        rt_name = runtime_name or job.get("runtime_name")
+        run_dir = remote_run_dir or job.get("remote_run_dir") or f"/content/miniswe/runs/{job.get('run_name') or 'run'}"
+        job_pid = pid if pid is not None else job.get("pid")
+        out_dir = local_output_dir or Path(job.get("local_output_dir") or f"runs/{job.get('run_name') or 'run'}")
+        out_dir.mkdir(parents=True, exist_ok=True)
+
+        report: dict[str, Any] = {
+            "run_name": job.get("run_name"),
+            "runtime_name": rt_name,
+            "remote_run_dir": run_dir,
+            "gpu_assigned": job.get("gpu_assigned"),
+            "stop_info": None,
+            "downloaded_files": [],
+            "summary": None,
+            "post_stop_usage": None,
+            "error": None,
+            "collected_at_utc": None,
+        }
+
+        handle = self.get_runtime_handle(rt_name)
+        runtime: Any = None
+        try:
+            if handle is not None:
+                report["runtime_name"] = handle.name
+                if not force:
+                    remote_pid_path = f"{run_dir}/colab_train.pid"
+                    remote_done_path = f"{run_dir}/colab_train.done"
+                    remote_rc_path = f"{run_dir}/colab_train.rc"
+                    stop_script = (
+                        "import json, os, signal, time\n"
+                        f"pid = {job_pid!r}\n"
+                        f"if pid is None and os.path.exists({remote_pid_path!r}):\n"
+                        "    try:\n"
+                        f"        pid = int(open({remote_pid_path!r}).read().strip())\n"
+                        "    except Exception:\n"
+                        "        pid = None\n"
+                        "def _is_alive(p):\n"
+                        "    if p is None:\n"
+                        "        return False\n"
+                        "    try:\n"
+                        "        os.kill(int(p), 0)\n"
+                        "        sp = f'/proc/{int(p)}/stat'\n"
+                        "        if os.path.exists(sp):\n"
+                        "            st = open(sp).read().split(') ', 1)[1].split()[0]\n"
+                        "            return st != 'Z'\n"
+                        "        return True\n"
+                        "    except OSError:\n"
+                        "        return False\n"
+                        "was_running = _is_alive(pid)\n"
+                        "sent_sigterm = False\n"
+                        "if was_running:\n"
+                        "    try:\n"
+                        "        os.kill(int(pid), signal.SIGTERM)\n"
+                        "        sent_sigterm = True\n"
+                        "    except OSError:\n"
+                        "        pass\n"
+                        f"    deadline = time.time() + {max(0.0, float(grace_sec))!r}\n"
+                        "    while time.time() < deadline:\n"
+                        f"        if os.path.exists({remote_done_path!r}) or not _is_alive(pid):\n"
+                        "            break\n"
+                        "        time.sleep(2.0)\n"
+                        "exited_cleanly = not _is_alive(pid)\n"
+                        "rc = None\n"
+                        f"if os.path.exists({remote_done_path!r}):\n"
+                        "    try:\n"
+                        f"        rc = json.load(open({remote_done_path!r}, encoding='utf-8')).get('returncode')\n"
+                        "    except Exception:\n"
+                        "        rc = None\n"
+                        f"elif os.path.exists({remote_rc_path!r}):\n"
+                        "    try:\n"
+                        f"        rc = int(open({remote_rc_path!r}).read().strip())\n"
+                        "    except Exception:\n"
+                        "        rc = None\n"
+                        "print('STOP_JSON:' + json.dumps({'pid': pid, 'was_running': was_running, 'sent_sigterm': sent_sigterm, 'exited_cleanly': exited_cleanly, 'returncode': rc}), flush=True)\n"
+                    )
+                    runtime = self._runtime_factory(handle)
+                    outputs = runtime.execute_code(stop_script, timeout=max(60.0, float(grace_sec) + 30.0))
+                    report["stop_info"] = self._extract_marked_json(outputs, "STOP_JSON:")
+
+                contents = self._contents_factory(handle)
+                for fname in ("run_summary.json", "metrics.jsonl", "colab_train.log", "colab_train.done"):
+                    local_file = out_dir / fname
+                    if _download_remote_file(contents, f"{run_dir}/{fname}", local_file):
+                        report["downloaded_files"].append(fname)
+                        if fname == "colab_train.log":
+                            sanitized = _sanitize_log_text(
+                                local_file.read_text(encoding="utf-8", errors="replace"),
+                                [handle.token],
+                            )
+                            local_file.write_text(sanitized, encoding="utf-8")
+
+                summary_path = out_dir / "run_summary.json"
+                if summary_path.exists():
+                    report["summary"] = json.loads(summary_path.read_text(encoding="utf-8"))
+        except BaseException as exc:
+            report["error"] = _sanitize_log_text(
+                f"{type(exc).__name__}: {exc}",
+                [handle.token] if handle else None,
+            )
+            raise
+        finally:
+            if runtime is not None:
+                try:
+                    runtime.stop()
+                except Exception:
+                    pass
+            print("[colab-public] Tearing down runtime and verifying zero active usage...", flush=True)
+            report["post_stop_usage"] = self.stop_all_and_verify_zero(handle.name if handle else rt_name)
+            report["collected_at_utc"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            print(
+                f"[colab-public] Teardown verified={report['post_stop_usage'].get('zero_verified')} "
+                f"(active={report['post_stop_usage'].get('active_assignments')}, "
+                f"rate={report['post_stop_usage'].get('usage_rate_per_hr')}/hr)",
+                flush=True,
+            )
+            self._write_json_safe(out_dir / "colab_collect_report.json", report)
+            if job_file and job:
+                job["stopped"] = True
+                job["collected_at_utc"] = report["collected_at_utc"]
+                job["post_stop_usage"] = report["post_stop_usage"]
+                self._write_json_safe(job_file, job)
+
+        return report
+
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="MiniSWE Google Colab Public API (v1beta/runtimes) helper.")
@@ -711,13 +1468,65 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_run = sub.add_parser("run-pretrain", help="Run train/01_pretrain.py on a Public API Colab GPU.")
     p_run.add_argument("--archive", type=str, required=True)
     p_run.add_argument("--gpu", type=str, required=True)
+    p_run.add_argument("--fallback-gpus", nargs="*", default=[])
+    p_run.add_argument("--no-fallback", action="store_true")
     p_run.add_argument("--run-name", type=str, required=True)
     p_run.add_argument("--local-output-dir", type=str, required=True)
     p_run.add_argument("--high-mem", action="store_true")
     p_run.add_argument("--exec-timeout-sec", type=float, default=0.0)
     p_run.add_argument("--report-json", type=str, default="")
     p_run.add_argument("pretrain_args", nargs=argparse.REMAINDER)
+
+    p_start = sub.add_parser("start-pretrain", help="Launch detached background training on Colab GPU (A100->L4 fallback).")
+    p_start.add_argument("--archive", type=str, required=True)
+    p_start.add_argument("--gpu", type=str, default="A100")
+    p_start.add_argument("--fallback-gpus", nargs="*", default=["L4"])
+    p_start.add_argument("--no-fallback", action="store_true")
+    p_start.add_argument("--run-name", type=str, required=True)
+    p_start.add_argument("--local-output-dir", type=str, required=True)
+    p_start.add_argument("--high-mem", action="store_true")
+    p_start.add_argument("--job-file", type=str, default="")
+    p_start.add_argument("--report-json", type=str, default="")
+    p_start.add_argument("pretrain_args", nargs=argparse.REMAINDER)
+
+    p_status = sub.add_parser("status", help="Inspect a detached Colab training job without stopping it.")
+    p_status.add_argument("--job-file", type=str, default="")
+    p_status.add_argument("--run-name", type=str, default="")
+    p_status.add_argument("--runtime-name", type=str, default="")
+    p_status.add_argument("--remote-run-dir", type=str, default="")
+    p_status.add_argument("--pid", type=int, default=None)
+    p_status.add_argument("--tail-lines", type=int, default=40)
+    p_status.add_argument("--download-logs", action="store_true")
+    p_status.add_argument("--local-output-dir", type=str, default="")
+
+    p_collect = sub.add_parser("collect-and-stop", help="Stop detached job gracefully, download logs, destroy runtime.")
+    p_collect.add_argument("--job-file", type=str, default="")
+    p_collect.add_argument("--run-name", type=str, default="")
+    p_collect.add_argument("--runtime-name", type=str, default="")
+    p_collect.add_argument("--remote-run-dir", type=str, default="")
+    p_collect.add_argument("--pid", type=int, default=None)
+    p_collect.add_argument("--local-output-dir", type=str, default="")
+    p_collect.add_argument("--grace-sec", type=float, default=120.0)
+    p_collect.add_argument("--force", action="store_true")
+    p_collect.add_argument("--report-json", type=str, default="")
     return p
+
+
+def _strip_remainder_dash(args_list: list[str]) -> list[str]:
+    p_args = list(args_list)
+    if p_args and p_args[0] == "--":
+        p_args = p_args[1:]
+    return p_args
+
+
+def _resolve_job_file_arg(job_file: str, run_name: str, local_output_dir: str) -> Path | None:
+    if job_file:
+        return Path(job_file)
+    if local_output_dir:
+        return Path(local_output_dir) / "colab_job.json"
+    if run_name:
+        return Path("runs") / run_name / "colab_job.json"
+    return None
 
 
 def main() -> None:
@@ -751,15 +1560,15 @@ def main() -> None:
         out_path.write_text(json.dumps(out, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print(json.dumps(out, indent=2, ensure_ascii=False))
     elif args.command == "run-pretrain":
-        p_args = list(args.pretrain_args)
-        if p_args and p_args[0] == "--":
-            p_args = p_args[1:]
+        p_args = _strip_remainder_dash(args.pretrain_args)
         rep = client.run_pretrain(
             archive_path=Path(args.archive),
             gpu=args.gpu,
             run_name=args.run_name,
             pretrain_args=p_args,
             local_output_dir=Path(args.local_output_dir),
+            fallback_gpus=list(args.fallback_gpus),
+            no_fallback=args.no_fallback,
             high_mem=args.high_mem,
             exec_timeout_sec=args.exec_timeout_sec,
         )
@@ -767,6 +1576,54 @@ def main() -> None:
             Path(args.report_json).write_text(json.dumps(rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         if rep.get("returncode") not in (0, None) or not rep.get("assigned"):
             sys.exit(int(rep.get("returncode") or 1))
+    elif args.command == "start-pretrain":
+        p_args = _strip_remainder_dash(args.pretrain_args)
+        gpu_candidates = resolve_gpu_candidates(args.gpu, list(args.fallback_gpus), no_fallback=args.no_fallback)
+        job_path = Path(args.job_file) if args.job_file else (Path(args.local_output_dir) / "colab_job.json")
+        rep = client.start_pretrain(
+            archive_path=Path(args.archive),
+            gpu_candidates=gpu_candidates,
+            run_name=args.run_name,
+            pretrain_args=p_args,
+            local_output_dir=Path(args.local_output_dir),
+            high_mem=args.high_mem,
+            job_file=job_path,
+        )
+        if args.report_json:
+            Path(args.report_json).write_text(json.dumps(rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        if not rep.get("started"):
+            sys.exit(1)
+    elif args.command == "status":
+        job_path = _resolve_job_file_arg(args.job_file, args.run_name, args.local_output_dir)
+        out_dir = Path(args.local_output_dir) if args.local_output_dir else (Path("runs") / args.run_name if args.run_name else None)
+        rep = client.get_detached_status(
+            runtime_name=args.runtime_name or None,
+            remote_run_dir=args.remote_run_dir or None,
+            pid=args.pid,
+            job_file=job_path,
+            tail_lines=args.tail_lines,
+            download_logs=args.download_logs,
+            local_output_dir=out_dir,
+        )
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+    elif args.command == "collect-and-stop":
+        job_path = _resolve_job_file_arg(args.job_file, args.run_name, args.local_output_dir)
+        out_dir = Path(args.local_output_dir) if args.local_output_dir else (Path("runs") / args.run_name if args.run_name else None)
+        rep = client.collect_and_stop(
+            runtime_name=args.runtime_name or None,
+            remote_run_dir=args.remote_run_dir or None,
+            pid=args.pid,
+            local_output_dir=out_dir,
+            job_file=job_path,
+            grace_sec=args.grace_sec,
+            force=args.force,
+        )
+        if args.report_json:
+            Path(args.report_json).write_text(json.dumps(rep, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(json.dumps(rep, indent=2, ensure_ascii=False))
+        if not (rep.get("post_stop_usage") or {}).get("zero_verified"):
+            sys.exit(1)
 
 
 if __name__ == "__main__":

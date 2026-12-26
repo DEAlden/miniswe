@@ -250,6 +250,10 @@ def create_repo_archive(repo_root: Path, archive_path: Path) -> Path:
 def resolve_colab_python(colab_bin: str = "colab") -> str:
     """Resolve the Python interpreter that owns `colab_cli` by inspecting `colab`'s shebang."""
     exe = shutil.which(colab_bin)
+    if not exe:
+        cand_exe = Path.home() / ".local" / "bin" / colab_bin
+        if cand_exe.is_file():
+            exe = str(cand_exe)
     if exe:
         try:
             with open(exe, "r", encoding="utf-8", errors="ignore") as f:
@@ -281,6 +285,8 @@ def run_pretrain_via_public_api(
     run_name: str,
     pretrain_args: list[str],
     local_output_dir: Path,
+    fallback_gpus: list[str] | None = None,
+    no_fallback: bool = False,
     quota_project: str = DEFAULT_QUOTA_PROJECT,
     high_mem: bool = False,
     max_relay_sessions: int = 1,
@@ -326,6 +332,11 @@ def run_pretrain_via_public_api(
                 "--report-json",
                 str(report_file),
             ]
+            if fallback_gpus:
+                cmd.append("--fallback-gpus")
+                cmd.extend(fallback_gpus)
+            if no_fallback:
+                cmd.append("--no-fallback")
             if high_mem:
                 cmd.append("--high-mem")
             cmd.append("--")
@@ -365,6 +376,172 @@ def run_pretrain_via_public_api(
         json.dumps(report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
     return report
+
+
+def start_pretrain_via_public_api(
+    *,
+    repo_root: Path,
+    gpu: str,
+    run_name: str,
+    pretrain_args: list[str],
+    local_output_dir: Path,
+    fallback_gpus: list[str] | None = None,
+    no_fallback: bool = False,
+    quota_project: str = DEFAULT_QUOTA_PROJECT,
+    high_mem: bool = False,
+    job_file: Path | None = None,
+    colab_python: str | None = None,
+) -> dict[str, Any]:
+    """Package `git archive HEAD` and launch detached background training via Colab Public API."""
+    if not os.environ.get("HF_TOKEN"):
+        raise RuntimeError("HF_TOKEN environment variable is required to pass to Colab for HF shard/ckpt sync.")
+
+    local_output_dir.mkdir(parents=True, exist_ok=True)
+    job_path = job_file or (local_output_dir / "colab_job.json")
+    py_exe = colab_python or resolve_colab_python()
+    helper_script = Path(__file__).with_name("colab_public_api.py")
+    base_args = _ensure_run_args(run_name, pretrain_args)
+
+    with tempfile.TemporaryDirectory(prefix="miniswe_colab_start_") as tmp:
+        archive_path = create_repo_archive(repo_root, Path(tmp) / "miniswe_code.tar.gz")
+        report_file = Path(tmp) / "start_report.json"
+        cmd = [
+            py_exe,
+            "-u",
+            str(helper_script),
+            "--quota-project",
+            quota_project,
+            "start-pretrain",
+            "--archive",
+            str(archive_path),
+            "--gpu",
+            gpu,
+            "--run-name",
+            run_name,
+            "--local-output-dir",
+            str(local_output_dir),
+            "--job-file",
+            str(job_path),
+            "--report-json",
+            str(report_file),
+        ]
+        if fallback_gpus is not None:
+            cmd.append("--fallback-gpus")
+            cmd.extend(fallback_gpus)
+        if no_fallback:
+            cmd.append("--no-fallback")
+        if high_mem:
+            cmd.append("--high-mem")
+        cmd.append("--")
+        cmd.extend(base_args)
+
+        env = os.environ.copy()
+        env["PYTHONPATH"] = str(repo_root)
+        proc = subprocess.run(cmd, env=env, check=False)
+
+        if report_file.exists():
+            return json.loads(report_file.read_text(encoding="utf-8"))
+        return {
+            "run_name": run_name,
+            "gpu_requested": [gpu] + (list(fallback_gpus) if fallback_gpus and not no_fallback else []),
+            "assigned": False,
+            "started": False,
+            "returncode": proc.returncode,
+            "error": f"Public API helper exited with code {proc.returncode} without writing report",
+        }
+
+
+def status_via_public_api(
+    *,
+    repo_root: Path,
+    run_name: str = "",
+    job_file: Path | None = None,
+    runtime_name: str = "",
+    remote_run_dir: str = "",
+    tail_lines: int = 40,
+    download_logs: bool = False,
+    local_output_dir: Path | None = None,
+    quota_project: str = DEFAULT_QUOTA_PROJECT,
+    colab_python: str | None = None,
+) -> int:
+    """Query status of a detached Colab Public API job without stopping it."""
+    py_exe = colab_python or resolve_colab_python()
+    helper_script = Path(__file__).with_name("colab_public_api.py")
+    cmd = [
+        py_exe,
+        "-u",
+        str(helper_script),
+        "--quota-project",
+        quota_project,
+        "status",
+        "--tail-lines",
+        str(tail_lines),
+    ]
+    resolved_job = job_file or (Path("runs") / run_name / "colab_job.json" if run_name else None)
+    if resolved_job is not None:
+        cmd.extend(["--job-file", str(resolved_job)])
+    if run_name:
+        cmd.extend(["--run-name", run_name])
+    if runtime_name:
+        cmd.extend(["--runtime-name", runtime_name])
+    if remote_run_dir:
+        cmd.extend(["--remote-run-dir", remote_run_dir])
+    if download_logs:
+        cmd.append("--download-logs")
+    if local_output_dir is not None:
+        cmd.extend(["--local-output-dir", str(local_output_dir)])
+    elif run_name:
+        cmd.extend(["--local-output-dir", str(Path("runs") / run_name)])
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root)
+    return subprocess.run(cmd, env=env, check=False).returncode
+
+
+def collect_and_stop_via_public_api(
+    *,
+    repo_root: Path,
+    run_name: str = "",
+    job_file: Path | None = None,
+    runtime_name: str = "",
+    remote_run_dir: str = "",
+    local_output_dir: Path | None = None,
+    grace_sec: float = 120.0,
+    force: bool = False,
+    quota_project: str = DEFAULT_QUOTA_PROJECT,
+    colab_python: str | None = None,
+) -> int:
+    """Gracefully stop a detached Colab job, collect logs/summary, destroy runtime, and verify zero usage."""
+    py_exe = colab_python or resolve_colab_python()
+    helper_script = Path(__file__).with_name("colab_public_api.py")
+    resolved_out = local_output_dir or (Path("runs") / run_name if run_name else None)
+    resolved_job = job_file or (resolved_out / "colab_job.json" if resolved_out is not None else None)
+    cmd = [
+        py_exe,
+        "-u",
+        str(helper_script),
+        "--quota-project",
+        quota_project,
+        "collect-and-stop",
+        "--grace-sec",
+        str(grace_sec),
+    ]
+    if resolved_job is not None:
+        cmd.extend(["--job-file", str(resolved_job)])
+    if run_name:
+        cmd.extend(["--run-name", run_name])
+    if runtime_name:
+        cmd.extend(["--runtime-name", runtime_name])
+    if remote_run_dir:
+        cmd.extend(["--remote-run-dir", remote_run_dir])
+    if resolved_out is not None:
+        cmd.extend(["--local-output-dir", str(resolved_out)])
+    if force:
+        cmd.append("--force")
+
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(repo_root)
+    return subprocess.run(cmd, env=env, check=False).returncode
 
 
 def run_pretrain_on_colab(
@@ -531,12 +708,42 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     p_run = sub.add_parser("run-pretrain", help="Run train/01_pretrain.py on Colab GPU with guaranteed cleanup.")
     p_run.add_argument("--gpu", type=str, required=True)
+    p_run.add_argument("--fallback-gpus", nargs="*", default=[])
+    p_run.add_argument("--no-fallback", action="store_true")
     p_run.add_argument("--run-name", type=str, required=True)
     p_run.add_argument("--high-mem", action="store_true")
     p_run.add_argument("--max-relay-sessions", type=int, default=1)
     p_run.add_argument("--exec-timeout-sec", type=float, default=0.0)
     p_run.add_argument("--local-output-dir", type=str, default="")
     p_run.add_argument("pretrain_args", nargs=argparse.REMAINDER, help="Arguments passed after `--` to train/01_pretrain.py")
+
+    p_start = sub.add_parser("start-pretrain", help="Launch detached background pretraining on Colab GPU (A100->L4 fallback).")
+    p_start.add_argument("--run-name", type=str, required=True)
+    p_start.add_argument("--gpu", type=str, default="A100")
+    p_start.add_argument("--fallback-gpus", nargs="*", default=["L4"])
+    p_start.add_argument("--no-fallback", action="store_true")
+    p_start.add_argument("--high-mem", action="store_true")
+    p_start.add_argument("--local-output-dir", type=str, default="")
+    p_start.add_argument("--job-file", type=str, default="")
+    p_start.add_argument("pretrain_args", nargs=argparse.REMAINDER, help="Arguments passed after `--` to train/01_pretrain.py")
+
+    p_status = sub.add_parser("status", help="Inspect a detached Colab training job without stopping it.")
+    p_status.add_argument("--run-name", type=str, default="")
+    p_status.add_argument("--job-file", type=str, default="")
+    p_status.add_argument("--runtime-name", type=str, default="")
+    p_status.add_argument("--remote-run-dir", type=str, default="")
+    p_status.add_argument("--tail-lines", type=int, default=40)
+    p_status.add_argument("--download-logs", action="store_true")
+    p_status.add_argument("--local-output-dir", type=str, default="")
+
+    p_collect = sub.add_parser("collect-and-stop", help="Stop detached Colab job gracefully, collect logs, destroy runtime.")
+    p_collect.add_argument("--run-name", type=str, default="")
+    p_collect.add_argument("--job-file", type=str, default="")
+    p_collect.add_argument("--runtime-name", type=str, default="")
+    p_collect.add_argument("--remote-run-dir", type=str, default="")
+    p_collect.add_argument("--local-output-dir", type=str, default="")
+    p_collect.add_argument("--grace-sec", type=float, default=120.0)
+    p_collect.add_argument("--force", action="store_true")
     return p
 
 
@@ -589,6 +796,8 @@ def main() -> None:
                 run_name=args.run_name,
                 pretrain_args=list(args.pretrain_args),
                 local_output_dir=out_dir,
+                fallback_gpus=list(args.fallback_gpus),
+                no_fallback=args.no_fallback,
                 quota_project=args.quota_project,
                 high_mem=args.high_mem,
                 max_relay_sessions=args.max_relay_sessions,
@@ -601,6 +810,61 @@ def main() -> None:
             ):
                 sys.exit(1)
             return
+        elif args.command == "start-pretrain":
+            out_dir = Path(args.local_output_dir or f"runs/{args.run_name}")
+            job_file = Path(args.job_file) if args.job_file else (out_dir / "colab_job.json")
+            rep = start_pretrain_via_public_api(
+                repo_root=repo_root,
+                gpu=args.gpu,
+                run_name=args.run_name,
+                pretrain_args=list(args.pretrain_args),
+                local_output_dir=out_dir,
+                fallback_gpus=list(args.fallback_gpus),
+                no_fallback=args.no_fallback,
+                quota_project=args.quota_project,
+                high_mem=args.high_mem,
+                job_file=job_file,
+                colab_python=py_exe,
+            )
+            print(json.dumps(rep, indent=2, ensure_ascii=False))
+            if not rep.get("started"):
+                sys.exit(1)
+            return
+        elif args.command == "status":
+            job_file = Path(args.job_file) if args.job_file else None
+            out_dir = Path(args.local_output_dir) if args.local_output_dir else None
+            rc = status_via_public_api(
+                repo_root=repo_root,
+                run_name=args.run_name,
+                job_file=job_file,
+                runtime_name=args.runtime_name,
+                remote_run_dir=args.remote_run_dir,
+                tail_lines=args.tail_lines,
+                download_logs=args.download_logs,
+                local_output_dir=out_dir,
+                quota_project=args.quota_project,
+                colab_python=py_exe,
+            )
+            sys.exit(rc)
+        elif args.command == "collect-and-stop":
+            job_file = Path(args.job_file) if args.job_file else None
+            out_dir = Path(args.local_output_dir) if args.local_output_dir else None
+            rc = collect_and_stop_via_public_api(
+                repo_root=repo_root,
+                run_name=args.run_name,
+                job_file=job_file,
+                runtime_name=args.runtime_name,
+                remote_run_dir=args.remote_run_dir,
+                local_output_dir=out_dir,
+                grace_sec=args.grace_sec,
+                force=args.force,
+                quota_project=args.quota_project,
+                colab_python=py_exe,
+            )
+            sys.exit(rc)
+
+    if args.command in ("start-pretrain", "status", "collect-and-stop"):
+        raise NotImplementedError(f"{args.command} is only supported with --backend public-api")
 
     runner = ColabRunner(
         auth=args.auth,
