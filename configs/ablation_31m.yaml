@@ -42,7 +42,9 @@ training:
   schedule: wsd
   weight_decay: 0.1
   dtype: bfloat16
-  seeds: [42, 137]
+  seed: 42
+  deterministic_data_order: true
+  significance_test: "val_000_paired_bootstrap"
 
 long_range_a8:
   context_length: 16384
