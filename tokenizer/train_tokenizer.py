@@ -977,29 +977,31 @@ def _do_hf_upload(
     shards_dir: Path,
     heldout_pool: Path,
 ) -> None:
-    print(f"[hf] Uploading tokenizer artifacts to {args.hf_repo} (repo_type={args.hf_repo_type})...", flush=True)
-    upload_to_hf(
-        repo_id=args.hf_repo,
-        repo_type=args.hf_repo_type,
-        local_dir=tok_dir,
-        path_in_repo="stage0/tokenizer_32k",
-        commit_message="stage0: upload 32,768 BPE tokenizer and 10k lossless roundtrip report",
-    )
-    print(f"[hf] Uploading packed 500M ablation shards & manifests to {args.hf_repo}...", flush=True)
+    shards_prefix = args.hf_shards_prefix.strip("/")
+    if not args.skip_tokenizer_upload:
+        print(f"[hf] Uploading tokenizer artifacts to {args.hf_repo} (repo_type={args.hf_repo_type})...", flush=True)
+        upload_to_hf(
+            repo_id=args.hf_repo,
+            repo_type=args.hf_repo_type,
+            local_dir=tok_dir,
+            path_in_repo="stage0/tokenizer_32k",
+            commit_message="stage0: upload 32,768 BPE tokenizer and 10k lossless roundtrip report",
+        )
+    print(f"[hf] Uploading packed shards & manifests to {args.hf_repo}/{shards_prefix}...", flush=True)
     upload_to_hf(
         repo_id=args.hf_repo,
         repo_type=args.hf_repo_type,
         local_dir=shards_dir,
-        path_in_repo="stage0/ablation_500m_shards",
-        commit_message="stage0: upload 500M ablation .bin/.role.bin shards, val/heldout shards, and mask audit",
+        path_in_repo=shards_prefix,
+        commit_message=f"stage0: upload packed shards and manifests to {shards_prefix}",
     )
-    if heldout_pool.exists():
+    if heldout_pool.exists() and not args.skip_tokenizer_upload:
         from huggingface_hub import HfApi
 
         api = HfApi(token=os.environ["HF_TOKEN"])
         api.upload_file(
             path_or_fileobj=str(heldout_pool),
-            path_in_repo="stage0/ablation_500m_shards/heldout_trajectories.jsonl.zst",
+            path_in_repo=f"{shards_prefix}/heldout_trajectories.jsonl.zst",
             repo_id=args.hf_repo,
             repo_type=args.hf_repo_type,
             commit_message="stage0: upload 1,000 held-out unseen-repo trajectories",
@@ -1032,6 +1034,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--compare-llama3", action="store_true")
     p.add_argument("--upload-hf", action="store_true")
     p.add_argument("--upload-only", action="store_true")
+    p.add_argument("--skip-tokenizer-upload", action="store_true")
+    p.add_argument("--hf-shards-prefix", type=str, default="stage0/ablation_500m_shards")
     p.add_argument("--hf-repo", type=str, default="DEAlden/miniswe-dev")
     p.add_argument("--hf-repo-type", type=str, default="model")
     return p
