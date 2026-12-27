@@ -29,6 +29,8 @@
 - **严禁高频重试循环**：无论旧版 Tunnel 接口还是 Public API，遇到 `HTTP 503` / `NO_RUNTIMES` 时均不得循环重试，探测固定单次请求（`COLAB_CLI_ASSIGN_RETRIES=0` 或最多 `1`），防止触发反滥用限制。
 - **用完必释**：任何探针或训练任务结束（含异常退出）必须销毁运行时并核验 `Active assignments: 0` 与 `Usage rate: 0.00/hr`。
 - **已知资源基线**（2026-12-26 Public API 实测）：账户订阅为 `Google AI Ultra`，当前余额 **`4,634.12 CU`**；官方 Public API (`colaboratory.googleapis.com/v1beta/runtimes`) 在配额项目 `project-74466d44-394f-41de-8d2` 下稳定可用；单账号硬并发上限为 **1 台活跃 GPU 运行时**（第二台返回 `TOO_MANY_ACTIVE_RUNTIMES`）；实测主力卡 **`NVIDIA A100-SXM4-40GB` (`9.59 CU/hr`, 39.49 GB VRAM, 83.5 GB RAM, 235.6 GB 盘)**、备选卡 **`NVIDIA L4` (`2.73 CU/hr`, 22.03 GB VRAM)**，`G4`/`H100` 多次探测为 `NO_RUNTIMES`。超过 8 分钟的训练任务必须走分离式后台启动（`start-pretrain` / `status` / `collect-and-stop`）以避免云端沙盒 600 秒本地命令超时。
+- **严禁超时误杀已进入训练的实例**：启动校验一旦观察到 `step >= 1` 且 loss 有限、无内核报错，本地等待超时或 WebSocket 瞬断**绝对禁止**调用 `delete_runtime` 回收实例（应保留实例并落盘任务元数据）；仅在未到达 `step 1` 的明确启动失败或核验完最终汇总/断点后才允许精确释放该单实例。
+- **Colab 保活、代理边界与本地 RTX A6000 双卡并行纪律**：Google Colab 无头脱离进程会让 Jupyter kernel 处于 `IDLE` 并在 ~23–25 分钟触发后端回收，且 Antigravity 云端定时轮次代理会拦截 `*.colab.dev` 写/WebSocket 请求。长训优先由本地常驻 RTX A6000（48 GB）主机运行 `scripts/colab_queue.py start-queue --keep-attached` 直连 Colab A100 跑满 23.15h 串行队列（15 分钟 HF 滚动断点），同时在本地 RTX A6000 上用 `scripts/local_queue.py` 并行跑**互不重叠**的实验列表，双方通过私有 HF 仓库 `DEAlden/miniswe-dev` 统一同步断点与结果。
 
 ## 4. 存储、凭据与无状态云端约束
 
