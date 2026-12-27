@@ -231,12 +231,43 @@ class ColabRunner:
         return record
 
 
+_COLAB_ARCHIVE_PATHS: tuple[str, ...] = (
+    "agent",
+    "configs",
+    "data",
+    "eval",
+    "export",
+    "model",
+    "scripts",
+    "tokenizer",
+    "train",
+    "pyproject.toml",
+)
+
+
 def create_repo_archive(repo_root: Path, archive_path: Path) -> Path:
-    """Create a clean tar.gz archive of the current repository code (tracked + unstaged source)."""
+    """Create a clean tar.gz archive of the current repository code (runtime paths only)."""
     archive_path.parent.mkdir(parents=True, exist_ok=True)
-    # Use git archive HEAD so no untracked data_raw/data_shards/secrets are ever bundled.
+    # Inspect tracked top-level entries in HEAD and archive only runtime directories/files
+    # so uv.lock, docs/assets PNGs, data_raw/data_shards, and secrets are never bundled.
+    ls_proc = subprocess.run(
+        ["git", "ls-tree", "--name-only", "HEAD"],
+        cwd=str(repo_root),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    selected: list[str] = []
+    if ls_proc.returncode == 0:
+        head_entries = set(ls_proc.stdout.splitlines())
+        selected = [p for p in _COLAB_ARCHIVE_PATHS if p in head_entries]
+
+    cmd = ["git", "archive", "--format=tar.gz", "-o", str(archive_path), "HEAD"]
+    if selected:
+        cmd.extend(["--", *selected])
+
     proc = subprocess.run(
-        ["git", "archive", "--format=tar.gz", "-o", str(archive_path), "HEAD"],
+        cmd,
         cwd=str(repo_root),
         capture_output=True,
         text=True,

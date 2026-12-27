@@ -569,3 +569,80 @@ def test_run_colab_detached_arg_parser() -> None:
     assert a_collect.command == "collect-and-stop"
     assert a_collect.grace_sec == pytest.approx(60.0)
 
+
+def test_create_repo_archive_excludes_docs_and_uv_lock(tmp_path: Any) -> None:
+    import tarfile
+    from pathlib import Path
+    from scripts.run_colab import create_repo_archive
+
+    repo_root = Path(__file__).resolve().parent.parent
+    archive_path = create_repo_archive(repo_root, tmp_path / "miniswe_code.tar.gz")
+    size = archive_path.stat().st_size
+    assert size < 180_000, f"Expected trimmed runtime archive < 180 KB, got {size} bytes"
+
+    with tarfile.open(archive_path, "r:gz") as tf:
+        names = set(tf.getnames())
+    assert "train/01_pretrain.py" in names
+    assert "configs/ablation_100m.yaml" in names
+    assert "uv.lock" not in names
+    assert not any(n == "docs" or n.startswith("docs/") for n in names)
+
+
+def test_upload_file_chunked_splits_large_archive_and_reassembles(tmp_path: Any) -> None:
+    import os
+    from scripts.colab_public_api import _remote_reassemble_snippet, _upload_file_chunked
+
+    # Small payload uploads directly in a single PUT with empty reassembly snippet.
+    small_file = tmp_path / "small.tar.gz"
+    small_bytes = b"x" * 1_000
+    small_file.write_bytes(small_bytes)
+    small_calls: list[tuple[str, bytes]] = []
+
+    class SmallContents:
+        def upload(self, local_path: str, remote_path: str) -> None:
+            with open(local_path, "rb") as f:
+                small_calls.append((remote_path, f.read()))
+
+    small_parts = _upload_file_chunked(
+        SmallContents(),
+        small_file,
+        "/content/small.tar.gz",
+        max_raw_bytes=120_000,
+    )
+    assert small_parts == ["/content/small.tar.gz"]
+    assert len(small_calls) == 1
+    assert small_calls[0][1] == small_bytes
+    assert _remote_reassemble_snippet("/content/small.tar.gz", small_parts) == ""
+
+    # Large payload splits into 3 chunks <= 120,000 bytes and reassembles bit-for-bit.
+    large_file = tmp_path / "large.tar.gz"
+    large_bytes = bytes((i * 31) % 256 for i in range(300_000))
+    large_file.write_bytes(large_bytes)
+    remote_dir = tmp_path / "remote"
+    remote_dir.mkdir()
+    remote_dst = str(remote_dir / "large.tar.gz")
+    large_calls: list[tuple[str, int]] = []
+
+    class LargeContents:
+        def upload(self, local_path: str, remote_path: str) -> None:
+            with open(local_path, "rb") as f:
+                chunk = f.read()
+            assert len(chunk) <= 120_000
+            large_calls.append((remote_path, len(chunk)))
+            with open(remote_path, "wb") as out_f:
+                out_f.write(chunk)
+
+    parts = _upload_file_chunked(
+        LargeContents(),
+        large_file,
+        remote_dst,
+        max_raw_bytes=120_000,
+    )
+    assert parts == [f"{remote_dst}.part0000", f"{remote_dst}.part0001", f"{remote_dst}.part0002"]
+    assert [size for _, size in large_calls] == [120_000, 120_000, 60_000]
+
+    snippet = _remote_reassemble_snippet(remote_dst, parts)
+    assert snippet
+    exec(snippet, {"os": os})
+    assert (remote_dir / "large.tar.gz").read_bytes() == large_bytes
+    assert all(not (remote_dir / f"large.tar.gz.part{i:04d}").exists() for i in range(3))

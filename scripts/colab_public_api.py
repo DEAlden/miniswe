@@ -187,6 +187,56 @@ def _download_remote_file(contents: Any, remote_path: str, local_path: Path) -> 
     return False
 
 
+DEFAULT_UPLOAD_CHUNK_BYTES = 120_000
+
+
+def _upload_file_chunked(
+    contents: Any,
+    local_path: Path,
+    remote_path: str,
+    *,
+    max_raw_bytes: int = DEFAULT_UPLOAD_CHUNK_BYTES,
+) -> list[str]:
+    """Upload a file via Colab Contents API, splitting into chunks when larger than max_raw_bytes."""
+    data = local_path.read_bytes()
+    if len(data) <= max_raw_bytes:
+        contents.upload(str(local_path), remote_path)
+        return [remote_path]
+
+    uploaded_parts: list[str] = []
+    with tempfile.TemporaryDirectory(prefix="miniswe_upload_chunks_") as tmpdir:
+        tmp_root = Path(tmpdir)
+        for idx, offset in enumerate(range(0, len(data), max_raw_bytes)):
+            part_local = tmp_root / f"part{idx:04d}"
+            part_local.write_bytes(data[offset : offset + max_raw_bytes])
+            part_remote = f"{remote_path}.part{idx:04d}"
+            contents.upload(str(part_local), part_remote)
+            uploaded_parts.append(part_remote)
+    return uploaded_parts
+
+
+def _remote_reassemble_snippet(remote_path: str, uploaded_parts: list[str]) -> str:
+    """Return Python code (assuming `os` is imported) to reassemble chunked uploads and remove parts."""
+    if uploaded_parts == [remote_path]:
+        return ""
+    return (
+        f"_reasm_parts = {uploaded_parts!r}\n"
+        f"_reasm_dst = {remote_path!r}\n"
+        "with open(_reasm_dst, 'wb') as _out_f:\n"
+        "    for _p in _reasm_parts:\n"
+        "        _src = None\n"
+        "        for _cand in (_p, _p.removeprefix('/content'), _p.removeprefix('/content/')):\n"
+        "            if _cand and os.path.exists(_cand):\n"
+        "                _src = _cand\n"
+        "                break\n"
+        "        if _src is None:\n"
+        "            raise FileNotFoundError(f'Missing uploaded archive chunk: {_p}')\n"
+        "        with open(_src, 'rb') as _in_f:\n"
+        "            _out_f.write(_in_f.read())\n"
+        "        os.remove(_src)\n"
+    )
+
+
 @dataclasses.dataclass
 class RuntimeHandle:
     """In-memory connection handle for an active Colab runtime (never serialized to disk)."""
@@ -781,7 +831,10 @@ class ColabPublicAPIClient:
 
             contents = self._contents_factory(handle)
             print(f"[colab-public] Uploading code archive ({archive_path.stat().st_size:,} bytes)...", flush=True)
-            contents.upload(str(archive_path), "/content/miniswe_code.tar.gz")
+            uploaded_parts = _upload_file_chunked(contents, archive_path, "/content/miniswe_code.tar.gz")
+            if len(uploaded_parts) > 1:
+                print(f"[colab-public] Uploaded code archive in {len(uploaded_parts)} chunks.", flush=True)
+            reassemble_code = _remote_reassemble_snippet("/content/miniswe_code.tar.gz", uploaded_parts)
 
             runtime = self._runtime_factory(handle)
             sess_rep["hardware"] = self._probe_hardware(runtime)
@@ -792,6 +845,7 @@ class ColabPublicAPIClient:
                 "import os, subprocess, sys, tarfile\n"
                 f"os.environ['HF_TOKEN'] = {hf_token!r}\n"
                 "os.makedirs('/content/miniswe', exist_ok=True)\n"
+                f"{reassemble_code}"
                 "archive = '/content/miniswe_code.tar.gz'\n"
                 "if not os.path.exists(archive) and os.path.exists('/miniswe_code.tar.gz'):\n"
                 "    archive = '/miniswe_code.tar.gz'\n"
@@ -966,7 +1020,10 @@ class ColabPublicAPIClient:
 
             contents = self._contents_factory(handle)
             print(f"[colab-public] Uploading code archive ({archive_path.stat().st_size:,} bytes)...", flush=True)
-            contents.upload(str(archive_path), "/content/miniswe_code.tar.gz")
+            uploaded_parts = _upload_file_chunked(contents, archive_path, "/content/miniswe_code.tar.gz")
+            if len(uploaded_parts) > 1:
+                print(f"[colab-public] Uploaded code archive in {len(uploaded_parts)} chunks.", flush=True)
+            reassemble_code = _remote_reassemble_snippet("/content/miniswe_code.tar.gz", uploaded_parts)
 
             runtime = self._runtime_factory(handle)
             job_record["hardware"] = self._probe_hardware(runtime)
@@ -1022,6 +1079,7 @@ class ColabPublicAPIClient:
             launch_script = (
                 "import json, os, subprocess, sys, tarfile, time\n"
                 "os.makedirs('/content/miniswe', exist_ok=True)\n"
+                f"{reassemble_code}"
                 "archive = '/content/miniswe_code.tar.gz'\n"
                 "if not os.path.exists(archive) and os.path.exists('/miniswe_code.tar.gz'):\n"
                 "    archive = '/miniswe_code.tar.gz'\n"
