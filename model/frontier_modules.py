@@ -13,6 +13,7 @@ BF16 stability, and zero custom CUDA extension dependencies:
 from __future__ import annotations
 
 import math
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -119,6 +120,304 @@ def gated_deltanet_recurrent(
     return torch.stack(outs, dim=2).to(orig_dtype)
 
 
+try:
+    import triton
+    import triton.language as tl
+
+    _HAS_TRITON = True
+except Exception:
+    triton = None  # type: ignore[assignment]
+    tl = None  # type: ignore[assignment]
+    _HAS_TRITON = False
+
+
+if _HAS_TRITON:
+
+    @triton.jit
+    def _gdn_state_fwd_kernel(
+        W_ptr,
+        U_ptr,
+        K_ptr,
+        D_ptr,
+        H_ptr,
+        N: tl.constexpr,
+        C: tl.constexpr,
+        DK: tl.constexpr,
+        BV: tl.constexpr,
+        stride_wb,
+        stride_wn,
+        stride_wc,
+        stride_wk,
+        stride_ub,
+        stride_un,
+        stride_uc,
+        stride_uv,
+        stride_kb,
+        stride_kn,
+        stride_kc,
+        stride_kk,
+        stride_db,
+        stride_dn,
+        stride_hb,
+        stride_hn,
+        stride_hk,
+        stride_hv,
+    ):
+        pid_bh = tl.program_id(0)
+        pid_v = tl.program_id(1)
+        offs_c = tl.arange(0, C)
+        offs_k = tl.arange(0, DK)
+        offs_v = pid_v * BV + tl.arange(0, BV)
+
+        h = tl.zeros((DK, BV), dtype=tl.float32)
+        for c in range(N):
+            h_ptrs = (
+                H_ptr
+                + pid_bh * stride_hb
+                + c * stride_hn
+                + offs_k[:, None] * stride_hk
+                + offs_v[None, :] * stride_hv
+            )
+            tl.store(h_ptrs, h)
+
+            w_ptrs = (
+                W_ptr
+                + pid_bh * stride_wb
+                + c * stride_wn
+                + offs_c[:, None] * stride_wc
+                + offs_k[None, :] * stride_wk
+            )
+            u_ptrs = (
+                U_ptr
+                + pid_bh * stride_ub
+                + c * stride_un
+                + offs_c[:, None] * stride_uc
+                + offs_v[None, :] * stride_uv
+            )
+            k_ptrs = (
+                K_ptr
+                + pid_bh * stride_kb
+                + c * stride_kn
+                + offs_c[:, None] * stride_kc
+                + offs_k[None, :] * stride_kk
+            )
+            d_val = tl.load(D_ptr + pid_bh * stride_db + c * stride_dn)
+
+            w = tl.load(w_ptrs)
+            u_tilde = tl.load(u_ptrs)
+            k = tl.load(k_ptrs)
+
+            u = u_tilde - tl.dot(w, h, input_precision="ieee")
+            h = d_val * h + tl.dot(tl.trans(k), u, input_precision="ieee")
+
+    @triton.jit
+    def _gdn_state_bwd_kernel(
+        W_ptr,
+        K_ptr,
+        D_ptr,
+        DH_in_ptr,
+        DH_next_out_ptr,
+        N: tl.constexpr,
+        C: tl.constexpr,
+        DK: tl.constexpr,
+        BV: tl.constexpr,
+        stride_wb,
+        stride_wn,
+        stride_wc,
+        stride_wk,
+        stride_kb,
+        stride_kn,
+        stride_kc,
+        stride_kk,
+        stride_db,
+        stride_dn,
+        stride_hb,
+        stride_hn,
+        stride_hk,
+        stride_hv,
+    ):
+        pid_bh = tl.program_id(0)
+        pid_v = tl.program_id(1)
+        offs_c = tl.arange(0, C)
+        offs_k = tl.arange(0, DK)
+        offs_v = pid_v * BV + tl.arange(0, BV)
+
+        dh = tl.zeros((DK, BV), dtype=tl.float32)
+        for c_rev in range(N):
+            c = N - 1 - c_rev
+            out_ptrs = (
+                DH_next_out_ptr
+                + pid_bh * stride_hb
+                + c * stride_hn
+                + offs_k[:, None] * stride_hk
+                + offs_v[None, :] * stride_hv
+            )
+            tl.store(out_ptrs, dh)
+
+            w_ptrs = (
+                W_ptr
+                + pid_bh * stride_wb
+                + c * stride_wn
+                + offs_c[:, None] * stride_wc
+                + offs_k[None, :] * stride_wk
+            )
+            k_ptrs = (
+                K_ptr
+                + pid_bh * stride_kb
+                + c * stride_kn
+                + offs_c[:, None] * stride_kc
+                + offs_k[None, :] * stride_kk
+            )
+            d_val = tl.load(D_ptr + pid_bh * stride_db + c * stride_dn)
+            dh_in = tl.load(
+                DH_in_ptr
+                + pid_bh * stride_hb
+                + c * stride_hn
+                + offs_k[:, None] * stride_hk
+                + offs_v[None, :] * stride_hv
+            )
+
+            w = tl.load(w_ptrs)
+            k = tl.load(k_ptrs)
+
+            du = tl.dot(k, dh, input_precision="ieee")
+            dh = dh_in + d_val * dh - tl.dot(tl.trans(w), du, input_precision="ieee")
+
+
+class _TritonGDNStateScan(torch.autograd.Function):
+    """Fused FP32 Triton forward/backward recurrence for GDN inter-chunk state `h_c`."""
+
+    @staticmethod
+    def forward(
+        ctx: Any,
+        W: torch.Tensor,
+        U: torch.Tensor,
+        K: torch.Tensor,
+        D: torch.Tensor,
+    ) -> torch.Tensor:
+        B, H, N, C, DK = W.shape
+        DV = U.shape[-1]
+        BH = B * H
+        BV = 32 if (DV >= 32 and DV % 32 == 0) else DV
+        W_c = W.reshape(BH, N, C, DK).contiguous()
+        U_c = U.reshape(BH, N, C, DV).contiguous()
+        K_c = K.reshape(BH, N, C, DK).contiguous()
+        D_c = D.reshape(BH, N).contiguous()
+        H_out = torch.empty((BH, N, DK, DV), device=W.device, dtype=torch.float32)
+        _gdn_state_fwd_kernel[(BH, DV // BV)](
+            W_c,
+            U_c,
+            K_c,
+            D_c,
+            H_out,
+            N=N,
+            C=C,
+            DK=DK,
+            BV=BV,
+            stride_wb=W_c.stride(0),
+            stride_wn=W_c.stride(1),
+            stride_wc=W_c.stride(2),
+            stride_wk=W_c.stride(3),
+            stride_ub=U_c.stride(0),
+            stride_un=U_c.stride(1),
+            stride_uc=U_c.stride(2),
+            stride_uv=U_c.stride(3),
+            stride_kb=K_c.stride(0),
+            stride_kn=K_c.stride(1),
+            stride_kc=K_c.stride(2),
+            stride_kk=K_c.stride(3),
+            stride_db=D_c.stride(0),
+            stride_dn=D_c.stride(1),
+            stride_hb=H_out.stride(0),
+            stride_hn=H_out.stride(1),
+            stride_hk=H_out.stride(2),
+            stride_hv=H_out.stride(3),
+            num_warps=4,
+            num_stages=2,
+        )
+        ctx.save_for_backward(W_c, U_c, K_c, D_c, H_out)
+        ctx.orig_shape = (B, H, N, C, DK, DV, BV)
+        return H_out.view(B, H, N, DK, DV)
+
+    @staticmethod
+    def backward(ctx: Any, grad_H: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        W_c, U_c, K_c, D_c, H_out = ctx.saved_tensors
+        B, H, N, C, DK, DV, BV = ctx.orig_shape
+        BH = B * H
+        gH = grad_H.reshape(BH, N, DK, DV).contiguous()
+        DH_next = torch.empty_like(H_out)
+        _gdn_state_bwd_kernel[(BH, DV // BV)](
+            W_c,
+            K_c,
+            D_c,
+            gH,
+            DH_next,
+            N=N,
+            C=C,
+            DK=DK,
+            BV=BV,
+            stride_wb=W_c.stride(0),
+            stride_wn=W_c.stride(1),
+            stride_wc=W_c.stride(2),
+            stride_wk=W_c.stride(3),
+            stride_kb=K_c.stride(0),
+            stride_kn=K_c.stride(1),
+            stride_kc=K_c.stride(2),
+            stride_kk=K_c.stride(3),
+            stride_db=D_c.stride(0),
+            stride_dn=D_c.stride(1),
+            stride_hb=DH_next.stride(0),
+            stride_hn=DH_next.stride(1),
+            stride_hk=DH_next.stride(2),
+            stride_hv=DH_next.stride(3),
+            num_warps=4,
+            num_stages=2,
+        )
+        u_all = U_c - torch.matmul(W_c, H_out)
+        du_all = torch.matmul(K_c, DH_next)
+        dW = -torch.matmul(du_all, H_out.transpose(-1, -2)).view(B, H, N, C, DK)
+        dU = du_all.view(B, H, N, C, DV)
+        dK = torch.matmul(u_all, DH_next.transpose(-1, -2)).view(B, H, N, C, DK)
+        dD = (DH_next * H_out).sum(dim=(-1, -2)).view(B, H, N, 1, 1)
+        return dW, dU, dK, dD
+
+
+@torch.compiler.disable
+def _gdn_inter_chunk_scan(
+    W_all: torch.Tensor,
+    U_tilde_all: torch.Tensor,
+    q_scaled_all: torch.Tensor,
+    M_causal: torch.Tensor,
+    k_state_scale: torch.Tensor,
+    chunk_decay: torch.Tensor,
+) -> torch.Tensor:
+    """Sequential inter-chunk state scan kept outside TorchInductor to prevent N-chunk graph unrolling."""
+    B, H, N, C, D_k = q_scaled_all.shape
+    D_v = U_tilde_all.shape[-1]
+    if (
+        _HAS_TRITON
+        and W_all.is_cuda
+        and C in (16, 32, 64, 128)
+        and D_k in (16, 32, 64, 128)
+        and D_v in (16, 32, 64, 128)
+    ):
+        H_all = _TritonGDNStateScan.apply(W_all, U_tilde_all, k_state_scale, chunk_decay)
+        u_all = U_tilde_all - torch.matmul(W_all, H_all)
+        out = torch.matmul(q_scaled_all, H_all) + torch.matmul(M_causal, u_all)
+        return out.reshape(B, H, N * C, D_v)
+
+    state = torch.zeros((B, H, D_k, D_v), device=q_scaled_all.device, dtype=torch.float32)
+    out_chunks: list[torch.Tensor] = []
+
+    for c in range(N):
+        u_c = U_tilde_all[:, :, c] - torch.matmul(W_all[:, :, c], state)  # (B, H, C, D_v)
+        o_c = torch.matmul(q_scaled_all[:, :, c], state) + torch.matmul(M_causal[:, :, c], u_c)
+        out_chunks.append(o_c)
+        state = chunk_decay[:, :, c] * state + torch.matmul(k_state_scale[:, :, c].transpose(-1, -2), u_c)
+
+    return torch.cat(out_chunks, dim=2)  # (B, H, T_pad, D_v)
+
+
 def gated_deltanet_chunkwise(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -189,16 +488,7 @@ def gated_deltanet_chunkwise(
     k_state_scale = torch.exp(gamma_end - gamma).unsqueeze(-1) * k_c  # (B, H, N, C, D_k)
     chunk_decay = torch.exp(gamma_end).unsqueeze(-1)  # (B, H, N, 1, 1)
 
-    state = torch.zeros((B, H, D_k, D_v), device=q.device, dtype=torch.float32)
-    out_chunks: list[torch.Tensor] = []
-
-    for c in range(N):
-        u_c = U_tilde_all[:, :, c] - torch.matmul(W_all[:, :, c], state)  # (B, H, C, D_v)
-        o_c = torch.matmul(q_scaled_all[:, :, c], state) + torch.matmul(M_causal[:, :, c], u_c)
-        out_chunks.append(o_c)
-        state = chunk_decay[:, :, c] * state + torch.matmul(k_state_scale[:, :, c].transpose(-1, -2), u_c)
-
-    out = torch.cat(out_chunks, dim=2)  # (B, H, T_pad, D_v)
+    out = _gdn_inter_chunk_scan(W_all, U_tilde_all, q_scaled_all, M_causal, k_state_scale, chunk_decay)
     if pad_len > 0:
         out = out[:, :, :T, :]
     return out.to(orig_dtype)

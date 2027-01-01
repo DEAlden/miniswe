@@ -80,6 +80,9 @@ def build_queue_jobs_for_experiments(
     keep_latest_checkpoints: int = 3,
     shards_dir: str = "data_shards/ablation_3b",
     hf_shards_prefix: str = "stage0/ablation_3b_shards",
+    muon_lr: float | None = None,
+    calibrate_e2_muon_lrs: Sequence[float] | None = None,
+    calibrate_e2_steps: int = 200,
 ) -> list[dict[str, Any]]:
     """Build deterministic queue job specs for an ordered sequence of experiment IDs."""
     expected_steps = max(1, math.ceil(int(total_tokens) / int(global_batch_tokens)))
@@ -94,28 +97,32 @@ def build_queue_jobs_for_experiments(
             raise ValueError(f"Duplicate experiment ID in queue: {exp_id}")
         seen.add(exp_id)
         run_name = f"{exp_id}_seed{int(seed)}"
-        jobs.append(
-            {
-                "run_name": run_name,
-                "experiment_id": exp_id,
-                "config": config,
-                "seed": int(seed),
-                "total_tokens": int(total_tokens),
-                "expected_steps": expected_steps,
-                "expected_tokens_seen": expected_tokens_seen,
-                "hf_run_prefix": f"stage1/{run_name}",
-                "dtype": dtype,
-                "seq_len": int(seq_len),
-                "micro_batch_size": int(micro_batch_size),
-                "global_batch_tokens": int(global_batch_tokens),
-                "log_every": int(log_every),
-                "eval_every": int(eval_every),
-                "eval_max_tokens": int(eval_max_tokens),
-                "keep_latest_checkpoints": int(keep_latest_checkpoints),
-                "shards_dir": shards_dir,
-                "hf_shards_prefix": hf_shards_prefix,
-            }
-        )
+        job_entry: dict[str, Any] = {
+            "run_name": run_name,
+            "experiment_id": exp_id,
+            "config": config,
+            "seed": int(seed),
+            "total_tokens": int(total_tokens),
+            "expected_steps": expected_steps,
+            "expected_tokens_seen": expected_tokens_seen,
+            "hf_run_prefix": f"stage1/{run_name}",
+            "dtype": dtype,
+            "seq_len": int(seq_len),
+            "micro_batch_size": int(micro_batch_size),
+            "global_batch_tokens": int(global_batch_tokens),
+            "log_every": int(log_every),
+            "eval_every": int(eval_every),
+            "eval_max_tokens": int(eval_max_tokens),
+            "keep_latest_checkpoints": int(keep_latest_checkpoints),
+            "shards_dir": shards_dir,
+            "hf_shards_prefix": hf_shards_prefix,
+        }
+        if muon_lr is not None and exp_id in ("E2", "A7"):
+            job_entry["muon_lr"] = float(muon_lr)
+        if calibrate_e2_muon_lrs and exp_id == "E2" and muon_lr is None:
+            job_entry["calibrate_muon_lrs"] = [float(x) for x in calibrate_e2_muon_lrs]
+            job_entry["calibrate_steps"] = int(calibrate_e2_steps)
+        jobs.append(job_entry)
     if not jobs:
         raise ValueError("At least one experiment ID must be specified.")
     return jobs
@@ -270,7 +277,7 @@ def _check_hf_job_completed(job):
 
 def _build_pretrain_cmd(job, remaining_min):
     run_name = job["run_name"]
-    return [
+    cmd = [
         sys.executable,
         "-u",
         "-m",
@@ -299,6 +306,125 @@ def _build_pretrain_cmd(job, remaining_min):
         "--hf-repo", CONFIG["hf_repo"],
         "--hf-run-prefix", str(job["hf_run_prefix"]),
     ]
+    if job.get("muon_lr") is not None:
+        cmd.extend(["--muon-lr", str(job["muon_lr"])])
+    return cmd
+
+
+def _maybe_calibrate_muon_lr(job, env, hf_errors):
+    cal_lrs = job.get("calibrate_muon_lrs")
+    if not cal_lrs or job.get("muon_lr") is not None:
+        return None
+    cal_steps = int(job.get("calibrate_steps", 200))
+    cal_remote_path = f"{{job['hf_run_prefix']}}/E2_lr_calibration.json"
+    token = os.environ.get("HF_TOKEN")
+    # Reuse prior HF calibration report if resuming E2 across sessions.
+    if token:
+        try:
+            from huggingface_hub import hf_hub_download
+            dl = hf_hub_download(
+                repo_id=CONFIG["hf_repo"],
+                repo_type="model",
+                filename=cal_remote_path,
+                token=token,
+            )
+            prev = json.loads(Path(dl).read_text(encoding="utf-8"))
+            if isinstance(prev, dict) and prev.get("recommended_muon_lr"):
+                rec = float(prev["recommended_muon_lr"])
+                job["muon_lr"] = rec
+                print(f"[e2-cal] Reusing archived HF calibration: recommended_muon_lr={{rec}}", flush=True)
+                return prev
+        except Exception:
+            pass
+
+    cal_results = []
+    for cand_lr in cal_lrs:
+        tag = f"E2_cal_lr_{{float(cand_lr):.0e}}".replace("+", "").replace("-", "m")
+        cdir = Path("/content/miniswe/runs") / tag
+        cdir.mkdir(parents=True, exist_ok=True)
+        cmd = [
+            sys.executable, "-u", "-m", "train.01_pretrain",
+            "--run-dir", str(cdir),
+            "--run-name", tag,
+            "--experiment-id", str(job["experiment_id"]),
+            "--config", str(job["config"]),
+            "--seed", str(job["seed"]),
+            "--dtype", str(job.get("dtype", "bfloat16")),
+            "--seq-len", str(job.get("seq_len", 4096)),
+            "--micro-batch-size", str(job.get("micro_batch_size", 4)),
+            "--global-batch-tokens", str(job.get("global_batch_tokens", 262144)),
+            "--max-steps", str(cal_steps),
+            "--muon-lr", str(cand_lr),
+            "--warmup-ratio", "0.10",
+            "--wsd-stable-only",
+            "--compile",
+            "--log-every", "50",
+            "--eval-every", str(cal_steps),
+            "--eval-max-tokens", str(job.get("eval_max_tokens", 2000000)),
+            "--checkpoint-interval-minutes", "999",
+            "--keep-latest-checkpoints", "0",
+            "--max-wall-minutes", "60",
+            "--shards-dir", str(job.get("shards_dir", "data_shards/ablation_3b")),
+            "--hf-shards-prefix", str(job.get("hf_shards_prefix", "stage0/ablation_3b_shards")),
+            "--hf-repo", CONFIG["hf_repo"],
+        ]
+        print(f"[e2-cal] Running {{cal_steps}}-step calibration for muon_lr={{cand_lr}}...", flush=True)
+        t0 = time.time()
+        proc = subprocess.Popen(cmd, cwd="/content/miniswe", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, env=env)
+        assert proc.stdout is not None
+        for raw_line in proc.stdout:
+            cl = _redact(raw_line).rstrip("\\n")
+            if cl and _is_milestone(cl):
+                print(f"[e2-cal:{{cand_lr}}] {{cl}}", flush=True)
+        rc = int(proc.wait())
+        sp = cdir / "run_summary.json"
+        summ = json.loads(sp.read_text(encoding="utf-8")) if sp.is_file() else {{}}
+        fe = summ.get("final_eval") or {{}}
+        entry = {{
+            "muon_lr": float(cand_lr),
+            "returncode": rc,
+            "elapsed_sec": round(time.time() - t0, 2),
+            "final_step": summ.get("final_step"),
+            "final_step_loss": summ.get("final_step_loss"),
+            "agentic_bpb": fe.get("agentic_bpb"),
+            "agentic_bpb_plus_01think": fe.get("agentic_bpb_plus_01think"),
+            "bpb_output_tokens": fe.get("bpb_output_tokens"),
+            "bpb_think": fe.get("bpb_think"),
+            "bpb_all": fe.get("bpb_all"),
+        }}
+        cal_results.append(entry)
+        print(f"[e2-cal] Done muon_lr={{cand_lr}}: rc={{rc}} AgenticBPB={{entry['agentic_bpb']}} OutBPB={{entry['bpb_output_tokens']}}", flush=True)
+
+    valid = [r for r in cal_results if r["returncode"] == 0 and r["agentic_bpb"] is not None]
+    best = min(valid, key=lambda r: r["agentic_bpb"]) if valid else None
+    rec_lr = float(best["muon_lr"]) if best else float(cal_lrs[0])
+    job["muon_lr"] = rec_lr
+    cal_payload = {{
+        "experiment_id": job["experiment_id"],
+        "calibration_steps": cal_steps,
+        "seed": job["seed"],
+        "warmup_ratio": 0.10,
+        "wsd_stable_only": True,
+        "candidates": cal_results,
+        "recommended_muon_lr": rec_lr,
+        "calibrated_at_utc": _utc_iso(),
+    }}
+    cal_local = Path("/content/miniswe/runs") / job["run_name"] / "E2_lr_calibration.json"
+    _write_json(cal_local, cal_payload)
+    if token:
+        try:
+            from huggingface_hub import HfApi
+            HfApi(token=token).upload_file(
+                path_or_fileobj=str(cal_local),
+                path_in_repo=cal_remote_path,
+                repo_id=CONFIG["hf_repo"],
+                repo_type="model",
+                commit_message=f"cal: E2 200-step muon_lr={{rec_lr}}",
+            )
+        except Exception as exc:
+            hf_errors.append(_redact(f"HF upload E2_lr_calibration.json failed: {{type(exc).__name__}}: {{exc}}")[:400])
+    _emit_event({{"event": "e2_calibration_done", "recommended_muon_lr": rec_lr, "candidates": cal_results}})
+    return cal_payload
 
 
 def _prune_completed_local_ckpts(run_dir):
@@ -411,10 +537,18 @@ def run_queue():
                 except OSError:
                     pass
 
-            cmd = _build_pretrain_cmd(job, remaining_min)
             env = os.environ.copy()
             env["PYTHONPATH"] = "/content/miniswe"
             env["PYTHONUNBUFFERED"] = "1"
+            if job.get("calibrate_muon_lrs") and job.get("muon_lr") is None:
+                _publish_status(current_job=f"{{run_name}}:calibrate_muon_lr", state="running")
+                _maybe_calibrate_muon_lr(job, env, hf_errors)
+                remaining_min = (CONFIG["hard_deadline_epoch"] - time.time()) / 60.0
+                if remaining_min < CONFIG["min_remaining_minutes_to_start"]:
+                    stop_reason = "wall_budget_exhausted"
+                    break
+
+            cmd = _build_pretrain_cmd(job, remaining_min)
             job_started_utc = _utc_iso()
 
             with open(log_path, "a", encoding="utf-8", buffering=1) as lf:
@@ -586,6 +720,22 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     tmp = path.with_name(f".{path.name}.tmp")
     tmp.write_text(json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     os.replace(tmp, path)
+
+
+def _reconnect_runtime_to_kernel(
+    client: ColabPublicAPIClient,
+    handle: RuntimeHandle,
+    *,
+    kernel_id: str | None,
+) -> Any:
+    """Attach a fresh ColabRuntime WebSocket to an already-running remote kernel."""
+    from scripts.colab_public_api import _default_runtime_factory
+
+    if getattr(client, "_runtime_factory", None) is _default_runtime_factory:
+        from colab_cli.runtime import ColabRuntime
+
+        return ColabRuntime(handle.url, handle.token, kernel_id=kernel_id)
+    return client._runtime_factory(handle)
 
 
 def _delete_single_runtime_and_verify(
@@ -940,21 +1090,117 @@ def launch_kernel_busy_queue(
             )
             return report
 
-        # Phase 3 (--keep-attached): keep official Jupyter WebSocket open to prevent 25m idle reaping.
+        # Phase 3 (--keep-attached): keep official Jupyter WebSocket open to prevent 25m idle reaping,
+        # automatically reconnecting with a refreshed proxy token if a transient proxy/network drop occurs.
         print(
             f"[colab-queue] Verified step={report['verified_step']}; staying attached until queue completes "
             f"(auto_reclaim_on_finish={auto_reclaim_on_finish}).",
             flush=True,
         )
         attached_error: str | None = None
+        max_consecutive_reconnects = 6
+        consecutive_reconnect_failures = 0
+        ws_reconnect_count = 0
+        last_connected_at = time.monotonic()
+        hard_stop_monotonic = time.monotonic() + float(max_session_hours) * 3600.0 + 900.0
         try:
             while not seen_idle:
-                if not ws_client.connection_ready.is_set():
-                    report["attached_detached_reason"] = "ws_disconnected"
+                if time.monotonic() >= hard_stop_monotonic:
+                    report["attached_detached_reason"] = "attached_deadline_reached"
                     print(
-                        "[colab-queue] WebSocket disconnected while attached; preserving runtime without deleting.",
+                        "[colab-queue] Attached monitor reached session deadline + 15m; "
+                        "detaching without deleting runtime.",
                         flush=True,
                     )
+                    break
+                if not ws_client.connection_ready.is_set():
+                    if not hasattr(client, "get_runtime_handle") or not report.get("kernel_id"):
+                        report["attached_detached_reason"] = "ws_disconnected"
+                        print(
+                            "[colab-queue] WebSocket disconnected while attached; preserving runtime without deleting.",
+                            flush=True,
+                        )
+                        break
+
+                    # If previous connection stayed healthy for >= 60s, reset consecutive failure counter.
+                    if (time.monotonic() - last_connected_at) >= 60.0:
+                        consecutive_reconnect_failures = 0
+
+                    reconnected = False
+                    while consecutive_reconnect_failures < max_consecutive_reconnects:
+                        consecutive_reconnect_failures += 1
+                        backoff_sec = min(30.0, 5.0 * (2 ** (consecutive_reconnect_failures - 1)))
+                        print(
+                            f"[colab-queue] WebSocket disconnected while attached; attempting reconnect "
+                            f"{consecutive_reconnect_failures}/{max_consecutive_reconnects} in {backoff_sec:.0f}s "
+                            "(preserving runtime without deleting)...",
+                            flush=True,
+                        )
+                        if runtime is not None:
+                            try:
+                                runtime.stop(shutdown_kernel=False)
+                            except Exception:
+                                pass
+                            runtime = None
+                        client._sleep(backoff_sec)
+                        try:
+                            fresh_handle = client.get_runtime_handle(handle.name)
+                        except Exception as exc:
+                            print(
+                                f"[colab-queue] Reconnect handle refresh failed: "
+                                f"{_sanitize_log_text(f'{type(exc).__name__}: {exc}', [handle.token])}",
+                                flush=True,
+                            )
+                            continue
+                        if fresh_handle is None:
+                            report["attached_detached_reason"] = "runtime_gone"
+                            print(
+                                f"[colab-queue] Runtime {handle.name} is no longer active during reconnect; "
+                                "stopping monitor without deleting.",
+                                flush=True,
+                            )
+                            break
+                        try:
+                            handle = fresh_handle
+                            runtime = _reconnect_runtime_to_kernel(
+                                client,
+                                fresh_handle,
+                                kernel_id=report.get("kernel_id"),
+                            )
+                            ws_client = runtime.kernel_client._manager.client
+                            if ws_client.connection_ready.is_set():
+                                ws_reconnect_count += 1
+                                report["ws_reconnect_count"] = ws_reconnect_count
+                                last_connected_at = time.monotonic()
+                                _write_json_atomic(job_file, report)
+                                print(
+                                    f"[colab-queue] Reconnected WebSocket to {handle.name} "
+                                    f"kernel={report.get('kernel_id')} (reconnect #{ws_reconnect_count}).",
+                                    flush=True,
+                                )
+                                reconnected = True
+                                break
+                        except Exception as exc:
+                            print(
+                                f"[colab-queue] Reconnect WebSocket attach failed: "
+                                f"{_sanitize_log_text(f'{type(exc).__name__}: {exc}', [handle.token])}",
+                                flush=True,
+                            )
+                            if runtime is not None:
+                                try:
+                                    runtime.stop(shutdown_kernel=False)
+                                except Exception:
+                                    pass
+                                runtime = None
+                    if reconnected:
+                        continue
+                    if not report.get("attached_detached_reason"):
+                        report["attached_detached_reason"] = "ws_disconnected"
+                        print(
+                            "[colab-queue] WebSocket reconnect retries exhausted; "
+                            "preserving runtime without deleting.",
+                            flush=True,
+                        )
                     break
                 try:
                     msg = ws_client.get_iopub_msg(timeout=1.0)
@@ -1052,6 +1298,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_start.add_argument("--queue-id", type=str, default=DEFAULT_QUEUE_ID)
     p_start.add_argument("--experiments", nargs="+", default=None, help="Ordered experiment IDs (default: E0 E1 E5 E4)")
     p_start.add_argument("--seed", type=int, default=42)
+    p_start.add_argument("--muon-lr", type=float, default=None, help="Optional calibrated Muon LR applied to E2/A7 jobs.")
+    p_start.add_argument(
+        "--calibrate-e2-muon-lrs",
+        nargs="+",
+        type=float,
+        default=None,
+        help="Run in-session E2 Muon LR calibration across these candidates before full E2 training.",
+    )
+    p_start.add_argument("--calibrate-e2-steps", type=int, default=200, help="Steps per E2 Muon LR calibration candidate.")
     p_start.add_argument("--max-session-hours", type=float, default=DEFAULT_MAX_SESSION_HOURS)
     p_start.add_argument("--min-remaining-minutes", type=float, default=DEFAULT_MIN_REMAINING_MINUTES)
     p_start.add_argument("--checkpoint-interval-minutes", type=float, default=DEFAULT_CHECKPOINT_INTERVAL_MINUTES)
@@ -1071,9 +1326,21 @@ def main() -> None:
         gpu_candidates = resolve_gpu_candidates(args.gpu, list(args.fallback_gpus), no_fallback=args.no_fallback)
         out_dir = Path(args.local_output_dir) if args.local_output_dir else (REPO_ROOT / "runs" / args.queue_id)
         jobs = (
-            build_queue_jobs_for_experiments(args.experiments, seed=args.seed)
+            build_queue_jobs_for_experiments(
+                args.experiments,
+                seed=args.seed,
+                muon_lr=args.muon_lr,
+                calibrate_e2_muon_lrs=args.calibrate_e2_muon_lrs,
+                calibrate_e2_steps=args.calibrate_e2_steps,
+            )
             if args.experiments
-            else build_queue_jobs_for_experiments(("E0", "E1", "E5", "E4"), seed=args.seed)
+            else build_queue_jobs_for_experiments(
+                ("E0", "E1", "E5", "E4"),
+                seed=args.seed,
+                muon_lr=args.muon_lr,
+                calibrate_e2_muon_lrs=args.calibrate_e2_muon_lrs,
+                calibrate_e2_steps=args.calibrate_e2_steps,
+            )
         )
         rep = launch_kernel_busy_queue(
             client=client,

@@ -216,3 +216,62 @@ def test_output_token_bpb_plus_think_and_position_buckets() -> None:
     assert abs(pb["2k-4k"]["agentic_bpb"] - 7.0) < 1e-4
     assert pb["2k-4k"]["tool_args_tokens"] == 2
 
+
+def test_window_extractor_matches_bpb_accumulator_and_paired_bootstrap() -> None:
+    from data.schema import ROLE_TOOL_CALL_META
+    from eval.bootstrap_stage1 import (
+        extract_window_bpb_on_arrays,
+        paired_bootstrap_compare,
+    )
+    from eval.eval_bpb import evaluate_model_bpb_on_arrays
+
+    class _BiasedLogitModel(nn.Module):
+        def __init__(self, vocab_size: int, boost: float) -> None:
+            super().__init__()
+            self.vocab_size = vocab_size
+            self.boost = boost
+
+        def forward(self, input_ids: torch.Tensor, return_logits: bool = True) -> dict:
+            B, T = input_ids.shape
+            logits = torch.zeros((B, T, self.vocab_size), dtype=torch.float32, device=input_ids.device)
+            # Predict token 5 slightly better when boost > 0
+            logits[:, :, 5] = self.boost
+            return {"logits": logits}
+
+    vocab_size = 64
+    byte_lengths = np.ones(vocab_size, dtype=np.int32)
+    byte_lengths[5] = 2
+
+    rng = np.random.default_rng(7)
+    n_tok = 40 * 32 + 1
+    tokens = rng.integers(1, vocab_size, size=n_tok, dtype=np.int64)
+    tokens[::2] = 5  # half the targets are token 5
+    roles = np.full(n_tok, ROLE_SYSTEM_AND_ENV, dtype=np.int64)
+    roles[1::4] = ROLE_THINK
+    roles[2::4] = ROLE_TOOL_ARGS
+    roles[3::8] = ROLE_TOOL_CALL_META
+
+    base_model = _BiasedLogitModel(vocab_size, boost=0.0)
+    better_model = _BiasedLogitModel(vocab_size, boost=2.5)
+    worse_model = _BiasedLogitModel(vocab_size, boost=-1.5)
+
+    ref = evaluate_model_bpb_on_arrays(base_model, tokens, roles, byte_lengths, seq_len=32, batch_size=4)
+    ext_base = extract_window_bpb_on_arrays(base_model, tokens, roles, byte_lengths, seq_len=32, batch_size=4)
+    ext_better = extract_window_bpb_on_arrays(better_model, tokens, roles, byte_lengths, seq_len=32, batch_size=4)
+    ext_worse = extract_window_bpb_on_arrays(worse_model, tokens, roles, byte_lengths, seq_len=32, batch_size=4)
+
+    # Exact bit-for-bit agreement with BPBAccumulator
+    for k in ("agentic_bpb", "agentic_bpb_plus_01think", "bpb_output_tokens", "bpb_think", "bpb_all"):
+        assert abs(ext_base["summary"][k] - ref[k]) < 1e-6
+
+    win_cmp = paired_bootstrap_compare(ext_base["arrays"], ext_better["arrays"], num_resamples=2000, seed=42)
+    assert win_cmp["passes_stage1_gate"] is True
+    assert win_cmp["metrics"]["agentic_bpb"]["significant_win"] is True
+    assert win_cmp["metrics"]["agentic_bpb"]["ci_high"] < 0.0
+
+    lose_cmp = paired_bootstrap_compare(ext_base["arrays"], ext_worse["arrays"], num_resamples=2000, seed=42)
+    assert lose_cmp["passes_stage1_gate"] is False
+    assert lose_cmp["metrics"]["agentic_bpb"]["significant_regression"] is True
+    assert lose_cmp["metrics"]["agentic_bpb"]["ci_low"] > 0.0
+
+

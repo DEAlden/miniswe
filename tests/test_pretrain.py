@@ -209,3 +209,23 @@ def test_end_to_end_pretrain_loss_drop_and_lossless_resume(tmp_path: Path) -> No
     assert summary["final_eval"]["agentic_bpb"] is not None
     assert (tmp_path / "run1" / "run_summary.json").exists()
     assert (tmp_path / "run1" / "metrics.jsonl").exists()
+
+
+def test_packed_shard_cursor_shuffled_order_is_deterministic(tmp_path: Path) -> None:
+    shards_dir = tmp_path / "shards"
+    _write_dummy_shards(shards_dir, "train", n_shards=8, n_tokens=64, vocab=64)
+
+    seq_cur = PackedShardCursor(shards_dir, prefix="train", seq_len=16, shard_order="sequential")
+    shuf_a = PackedShardCursor(shards_dir, prefix="train", seq_len=16, shard_order="shuffled", shard_shuffle_seed=42)
+    shuf_b = PackedShardCursor(shards_dir, prefix="train", seq_len=16, shard_order="shuffled", shard_shuffle_seed=42)
+
+    assert [p.name for p in shuf_a.tok_files] == [p.name for p in shuf_b.tok_files]
+    assert [p.name for p in shuf_a.tok_files] != [p.name for p in seq_cur.tok_files]
+    assert [p.name.replace(".bin.zst", ".role.bin.zst") for p in shuf_a.tok_files] == [
+        p.name for p in shuf_a.role_files
+    ]
+
+    xa, ya, ra = shuf_a.next_batch(2)
+    xb, yb, rb = shuf_b.next_batch(2)
+    assert torch.equal(xa, xb) and torch.equal(ya, yb) and torch.equal(ra, rb)
+

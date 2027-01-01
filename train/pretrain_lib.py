@@ -362,12 +362,24 @@ def ensure_stage0_assets_local(
 
 
 class PackedShardCursor:
-    """Memory-efficient deterministic sequential reader over paired `.bin.zst` + `.role.bin.zst` shards."""
+    """Memory-efficient deterministic reader over paired `.bin.zst` + `.role.bin.zst` shards."""
 
-    def __init__(self, shards_dir: Path, *, prefix: str = "train", seq_len: int = 4096) -> None:
+    def __init__(
+        self,
+        shards_dir: Path,
+        *,
+        prefix: str = "train",
+        seq_len: int = 4096,
+        shard_order: str = "sequential",
+        shard_shuffle_seed: int = 42,
+    ) -> None:
         self.shards_dir = Path(shards_dir)
         self.prefix = prefix
         self.seq_len = int(seq_len)
+        self.shard_order = str(shard_order).strip().lower()
+        self.shard_shuffle_seed = int(shard_shuffle_seed)
+        if self.shard_order not in ("sequential", "shuffled"):
+            raise ValueError(f"shard_order must be 'sequential' or 'shuffled', got {shard_order!r}")
         self.tok_files = [
             p for p in sorted(self.shards_dir.glob(f"{prefix}_*.bin.zst")) if not p.name.endswith(".role.bin.zst")
         ]
@@ -379,6 +391,11 @@ class PackedShardCursor:
         for rp in self.role_files:
             if not rp.exists():
                 raise FileNotFoundError(f"Missing paired role shard: {rp}")
+        if self.shard_order == "shuffled" and len(self.tok_files) > 1:
+            pairs = list(zip(self.tok_files, self.role_files))
+            random.Random(self.shard_shuffle_seed).shuffle(pairs)
+            self.tok_files = [p[0] for p in pairs]
+            self.role_files = [p[1] for p in pairs]
 
         self.epoch = 0
         self.shard_idx = 0
@@ -866,7 +883,13 @@ def run_pretrain(args: argparse.Namespace) -> dict[str, Any]:
         weight_decay=weight_decay,
         muon_lr=args.muon_lr,
     )
-    cursor = PackedShardCursor(shards_dir, prefix=args.train_prefix, seq_len=seq_len)
+    cursor = PackedShardCursor(
+        shards_dir,
+        prefix=args.train_prefix,
+        seq_len=seq_len,
+        shard_order=getattr(args, "shard_order", "sequential"),
+        shard_shuffle_seed=args.seed,
+    )
 
     hf_run_prefix = args.hf_run_prefix or f"stage1/{args.run_name}"
     ckpt_mgr = AsyncHFCheckpointManager(
@@ -925,6 +948,7 @@ def run_pretrain(args: argparse.Namespace) -> dict[str, Any]:
         "arch": args.arch,
         "experiment_id": args.experiment_id,
         "seed": args.seed,
+        "shard_order": getattr(args, "shard_order", "sequential"),
         "optimizer": opt_name,
         "peak_lr": peak_lr,
         "min_lr": min_lr,
@@ -1259,6 +1283,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--tokenizer", type=str, default="data_shards/tokenizer_32k/tokenizer.json")
     p.add_argument("--train-prefix", type=str, default="train")
     p.add_argument("--val-prefix", type=str, default="val")
+    p.add_argument(
+        "--shard-order",
+        choices=("sequential", "shuffled"),
+        default="sequential",
+        help="Deterministic shard traversal order (use 'shuffled' to keep WSD decay in-distribution)",
+    )
     p.add_argument("--max-train-shards", type=int, default=0, help="Limit HF train shard downloads (0 = all)")
     p.add_argument("--hf-shards-prefix", type=str, default="stage0/ablation_500m_shards")
     p.add_argument("--no-hf-pull", action="store_true")

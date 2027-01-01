@@ -864,6 +864,35 @@ def test_custom_experiments_and_local_queue(tmp_path: Path, monkeypatch: pytest.
     assert [j["run_name"] for j in custom_jobs] == ["E0_seed42", "E3_seed42"]
     assert all(j["expected_steps"] == 11445 and j["expected_tokens_seen"] == 3_000_238_080 for j in custom_jobs)
 
+    muon_jobs = cq.build_queue_jobs_for_experiments(["E13", "E2"], seed=42, muon_lr=1e-3)
+    assert "muon_lr" not in muon_jobs[0]
+    assert muon_jobs[1]["muon_lr"] == 1e-3
+    src_muon = cq.build_remote_queue_runner_source(
+        queue_id="q_muon_test",
+        runtime_name=RUNTIME_NAME,
+        jobs=muon_jobs,
+        assigned_epoch=1700000000.0,
+    )
+    ns_muon: dict[str, Any] = {}
+    exec(compile(src_muon, "_kernel_queue_runner.py", "exec"), ns_muon)
+    cmd_e13 = ns_muon["_build_pretrain_cmd"](muon_jobs[0], 600.0)
+    cmd_e2 = ns_muon["_build_pretrain_cmd"](muon_jobs[1], 600.0)
+    assert "--muon-lr" not in cmd_e13
+    assert cmd_e2[cmd_e2.index("--muon-lr") + 1] == "0.001"
+
+    cal_jobs = cq.build_queue_jobs_for_experiments(
+        ["E13", "E2"], seed=42, calibrate_e2_muon_lrs=[5e-4, 1e-3, 2e-3], calibrate_e2_steps=200
+    )
+    assert "calibrate_muon_lrs" not in cal_jobs[0]
+    assert cal_jobs[1]["calibrate_muon_lrs"] == [5e-4, 1e-3, 2e-3]
+    assert cal_jobs[1]["calibrate_steps"] == 200
+    src_cal = cq.build_remote_queue_runner_source(
+        queue_id="q_cal_test", runtime_name=RUNTIME_NAME, jobs=cal_jobs, assigned_epoch=1700000000.0
+    )
+    compile(src_cal, "_kernel_queue_runner_cal.py", "exec")
+    assert "_maybe_calibrate_muon_lr" in src_cal
+    assert "E2_lr_calibration.json" in src_cal
+
     reports_dir = tmp_path / "reports"
     reports_dir.mkdir(parents=True)
     # Pre-mark E4_seed42 as locally completed
@@ -920,4 +949,151 @@ def test_custom_experiments_and_local_queue(tmp_path: Path, monkeypatch: pytest.
     assert st == "report_conflict"
     assert "existing_conflict:E6_seed42_summary.json" in conflicts
     assert (reports_dir / "E6_seed42_summary.json").read_text(encoding="utf-8") == '{"different": true}\n'
+
+
+def test_local_queue_no_compile_flag(tmp_path: Path) -> None:
+    from scripts import local_queue as lq
+
+    job = cq.build_queue_jobs_for_experiments(["E4"], seed=42)[0]
+    cmd_default = lq.build_local_pretrain_cmd(job)
+    cmd_no_compile = lq.build_local_pretrain_cmd(job, compile_model=False)
+    assert "--compile" in cmd_default
+    assert "--compile" not in cmd_no_compile
+
+    args_default = lq.build_arg_parser().parse_args(["--experiments", "E4"])
+    args_no_compile = lq.build_arg_parser().parse_args(["--experiments", "E4", "--no-compile"])
+    assert args_default.no_compile is False
+    assert args_no_compile.no_compile is True
+
+    out = lq.run_local_queue(
+        jobs=[job],
+        repo_root=tmp_path,
+        reports_dir=tmp_path / "reports",
+        status_file=tmp_path / "status.json",
+        upload_hf=False,
+        compile_model=False,
+        dry_run=True,
+    )
+    assert out["compile"] is False
+    assert "--compile" not in out["jobs"][0]["command"]
+
+    assert lq.parse_micro_batch_overrides(["e9=2", "E14=2"]) == {"E9": 2, "E14": 2}
+    assert lq.parse_micro_batch_overrides(["E9=2,E14=2"]) == {"E9": 2, "E14": 2}
+
+
+def test_launch_keep_attached_ws_auto_reconnects_and_finishes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HF_TOKEN", "hf_test_secret_token_xyz")
+    monkeypatch.setattr(cq, "create_repo_archive", lambda _root, dst: (dst.write_bytes(b"tarbytes"), dst)[1])
+    handle1 = cq.RuntimeHandle(name=RUNTIME_NAME, url="https://example.invalid", token="tok-secret-1", endpoint="ep")
+    handle2 = cq.RuntimeHandle(name=RUNTIME_NAME, url="https://example.invalid", token="tok-secret-2", endpoint="ep")
+
+    rt1 = _FakeRuntime(
+        [_stream_msg("[step     50/11445] loss=6.8147 grad=1.4 lr=1.1e-4 tok/s=111,182 vram=12.48/39.5GB\n")]
+    )
+    orig_get = rt1.ws.get_iopub_msg
+    ready1 = {"ok": True}
+    rt1.ws.connection_ready = types.SimpleNamespace(is_set=lambda: ready1["ok"])
+
+    def _drop_after_step50(timeout: float = 1.0) -> dict[str, Any]:
+        try:
+            return orig_get(timeout=timeout)
+        except queue.Empty:
+            ready1["ok"] = False
+            raise
+
+    rt1.ws.get_iopub_msg = _drop_after_step50  # type: ignore[method-assign]
+
+    rt2 = _FakeRuntime(
+        [
+            _stream_msg("[step    100/11445] loss=5.5000 grad=1.0 lr=1.5e-4 tok/s=112,000 vram=12.48/39.5GB\n"),
+            _stream_msg('QUEUE_EVENT:{"event":"queue_finished","queue_id":"q","stop_reason":"all_completed","all_completed":true}\n'),
+            {"header": {"msg_type": "status"}, "parent_header": {"msg_id": "msg-123"}, "content": {"execution_state": "idle"}},
+        ]
+    )
+
+    class _ReconnectClient(_FakeLaunchClient):
+        def __init__(self) -> None:
+            super().__init__(
+                handle=handle1,
+                meta={"assigned": True, "runtime_name": RUNTIME_NAME, "gpu_assigned": "A100", "assign_elapsed_sec": 10.0},
+                runtime=rt1,
+            )
+            self.factory_calls = 0
+            self.handle_refreshes = 0
+
+        def _runtime_factory(self, _handle: Any) -> _FakeRuntime:
+            self.factory_calls += 1
+            return rt1 if self.factory_calls == 1 else rt2
+
+        def get_runtime_handle(self, runtime_name: str | None = None) -> Any:
+            assert runtime_name == RUNTIME_NAME
+            self.handle_refreshes += 1
+            return handle2
+
+    client = _ReconnectClient()
+    rep = cq.launch_kernel_busy_queue(
+        client=client,
+        repo_root=tmp_path,
+        gpu_candidates=["A100"],
+        queue_id=QUEUE_ID,
+        verify_min_step=50,
+        keep_attached=True,
+        auto_reclaim_on_finish=True,
+        local_output_dir=tmp_path / "out",
+    )
+    assert rep["started"] is True
+    assert rep.get("ws_reconnect_count") == 1
+    assert rep["verified_step"] == 100
+    assert client.handle_refreshes == 1
+    assert rep["reclaim"]["absent_verified"] is True
+    assert client.deleted == [RUNTIME_NAME]
+    assert rt1.stop_calls == [False]
+    assert rt2.stop_calls == [False]
+
+
+def test_launch_keep_attached_ws_reconnect_runtime_gone_does_not_delete(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HF_TOKEN", "hf_test_secret_token_xyz")
+    monkeypatch.setattr(cq, "create_repo_archive", lambda _root, dst: (dst.write_bytes(b"tarbytes"), dst)[1])
+    handle1 = cq.RuntimeHandle(name=RUNTIME_NAME, url="https://example.invalid", token="tok-secret-1", endpoint="ep")
+    rt1 = _FakeRuntime(
+        [_stream_msg("[step     50/11445] loss=6.8147 grad=1.4 lr=1.1e-4 tok/s=111,182 vram=12.48/39.5GB\n")]
+    )
+    orig_get = rt1.ws.get_iopub_msg
+    ready1 = {"ok": True}
+    rt1.ws.connection_ready = types.SimpleNamespace(is_set=lambda: ready1["ok"])
+
+    def _drop(timeout: float = 1.0) -> dict[str, Any]:
+        try:
+            return orig_get(timeout=timeout)
+        except queue.Empty:
+            ready1["ok"] = False
+            raise
+
+    rt1.ws.get_iopub_msg = _drop  # type: ignore[method-assign]
+
+    class _GoneClient(_FakeLaunchClient):
+        def get_runtime_handle(self, runtime_name: str | None = None) -> None:
+            return None
+
+    client = _GoneClient(
+        handle=handle1,
+        meta={"assigned": True, "runtime_name": RUNTIME_NAME, "gpu_assigned": "A100", "assign_elapsed_sec": 10.0},
+        runtime=rt1,
+    )
+    rep = cq.launch_kernel_busy_queue(
+        client=client,
+        repo_root=tmp_path,
+        gpu_candidates=["A100"],
+        queue_id=QUEUE_ID,
+        verify_min_step=50,
+        keep_attached=True,
+        auto_reclaim_on_finish=True,
+        local_output_dir=tmp_path / "out",
+    )
+    assert rep["started"] is True
+    assert rep.get("attached_detached_reason") == "runtime_gone"
+    assert client.deleted == []
+    assert rt1.stop_calls == [False]
+
+
 
